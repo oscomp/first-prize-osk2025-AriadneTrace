@@ -2,12 +2,8 @@
 import contextvars
 from typing import Optional
 
-_current_trace_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "_current_trace_id", default=None
-)
-_current_parent_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "_current_parent_id", default=None
-)
+_current_trace_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("_current_trace_id", default=None)
+_current_parent_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("_current_parent_id", default=None)
 
 def current_trace_id() -> Optional[str]:
     return _current_trace_id.get()
@@ -20,7 +16,7 @@ def set_current_trace(trace_id: Optional[str], parent_id: Optional[str] = None):
     _current_parent_id.set(parent_id)
 
 class TraceContext:
-    """Context manager to set/restore trace and parent ids."""
+    """Context manager to set trace_id and parent_id for the current context."""
     def __init__(self, trace_id: Optional[str], parent_id: Optional[str] = None):
         self.trace_id = trace_id
         self.parent_id = parent_id

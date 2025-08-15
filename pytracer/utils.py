@@ -6,9 +6,9 @@ import requests
 def get_logger(name: str, level: str = "INFO") -> logging.Logger:
     logger = logging.getLogger(name)
     if not logger.handlers:
-        h = logging.StreamHandler()
-        h.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
-        logger.addHandler(h)
+        ch = logging.StreamHandler()
+        ch.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
+        logger.addHandler(ch)
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
     return logger
 
@@ -19,22 +19,22 @@ def http_post_json(url: str, data: Any, timeout: float = 5.0):
     return requests.post(url, json=data, headers=headers, timeout=timeout)
 
 def nvtx_mark(message: str):
-    """Best-effort NVTX mark (optional). No-op if nvtx not available."""
+    """Best-effort NVTX range push/pop or mark. Silent if not available."""
     try:
-        # Preferred: torch.cuda.nvtx
         import torch
+        # torch.cuda.nvtx supports range_push/pop
         if torch.cuda.is_available():
-            import torch.cuda.nvtx as nvtx
-            nvtx.range_push(message)
-            nvtx.range_pop()
-            return
+            try:
+                import torch.cuda.nvtx as nvtx
+                nvtx.range_push(message)
+                nvtx.range_pop()
+                return
+            except Exception:
+                pass
     except Exception:
         pass
     try:
-        # Fallback: nvtx python pkg (cupy ships nvtx sometimes)
         import nvtx
         nvtx.mark(message)  # type: ignore
-        return
     except Exception:
         pass
-    # Silent no-op
