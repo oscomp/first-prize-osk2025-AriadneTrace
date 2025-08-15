@@ -1,0 +1,22 @@
+[
+  {
+    "name": "generate",
+    "cat": "python",
+    "ph": "B",
+    "ts": 1755250057984503,
+    "pid": 2445255,
+    "tid": 2445255,
+    "args": {
+      "input_len": 1
+    }
+  },
+  {
+    "name": "generate",
+    "cat": "python",
+    "ph": "E",
+    "ts": 1755250058149710,
+    "pid": 2445255,
+    "tid": 2445255,
+    "args": {}
+  }
+]

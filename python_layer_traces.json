@@ -1,0 +1,15 @@
+[
+  {
+    "trace_id": "dfee0a963e5f43199deb84e7d4a1352e",
+    "parent_id": "6fb9058d96b94304a4c6809022af7481",
+    "layer": "python",
+    "name": "generate",
+    "ts_start": 1755250538443852006,
+    "ts_end": 1755250538601191390,
+    "pid": 2451508,
+    "tid": 2451508,
+    "meta": {
+      "input_len": 1
+    }
+  }
+]
