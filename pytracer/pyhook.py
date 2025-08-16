@@ -128,6 +128,35 @@ class PythonTracer:
         self._patched: Dict[str, Tuple[Any, str, Callable]] = {}
         self._lock = threading.RLock()
 
+    def auto_patch_from_config(self, cfg_path: str = None):
+        from .config_loader import load_pytrace_config
+        cfg = load_pytrace_config(cfg_path)
+        modules: Dict[str, list] = cfg.get("modules", {})
+        layer_map: Dict[str, str] = cfg.get("layer_map", {})
+        meta_map: Dict[str, Any] = cfg.get("meta_map", {})
+
+        for mod_name, funcs in modules.items():
+            layer_name = layer_map.get(mod_name, self.default_layer)
+            meta_resolvers = {}
+            for fn in funcs:
+                key = f"{mod_name}.{fn}"
+                meta_fn_name = meta_map.get(key)
+                meta_resolvers[fn] = None
+                if meta_fn_name:
+                    try:
+                        meta_fn = getattr(__import__(__name__), meta_fn_name)
+                        meta_resolvers[fn] = meta_fn
+                    except Exception:
+                        pass
+
+            self.patch_module_functions(
+                module_or_name=mod_name,
+                func_names=funcs,
+                layer=layer_name,
+                meta_resolver=lambda fn, args, kwargs, fns=meta_resolvers: fns.get(fn.__name__, lambda *_: {})(fn, args, kwargs) if fns.get(fn.__name__) else {}
+            )
+
+
     def _update_cbpf_trace_map(self, trace_id_hex: str, tid: int, clear: bool = False):
         global _cbpf_tracer, _cbpf_tracer_ready
         if _cbpf_tracer is None or not _cbpf_tracer_ready:

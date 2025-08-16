@@ -1,0 +1,37 @@
+{
+  "python": {
+    "modules": {
+      "torch.nn.functional": ["linear", "conv2d", "relu", "sigmoid", "softmax"],
+      "torch": ["einsum"]
+    },
+    "layer_map": {
+      "torch.nn.functional": "python",
+      "torch": "python"
+    },
+    "meta_map": {
+      "torch.nn.functional.linear": null,
+      "torch.nn.functional.conv2d": null
+    }
+  },
+  "cbpf": {
+    "functions": [
+      "torch.nn.functional.linear",
+      "torch.nn.functional.conv2d",
+      "custom_module.my_func"
+    ],
+    "trace_layers": {
+      "cpu": "cbpf"
+    }
+  },
+  "cupti": {
+    "kernels": [
+      "cudaLaunchKernel",
+      "cudaMemcpy",
+      "cudaDeviceSynchronize"
+    ],
+    "nccl_ops": [
+      "ncclAllReduce",
+      "ncclBroadcast"
+    ]
+  }
+}

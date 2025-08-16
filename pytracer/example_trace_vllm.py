@@ -13,7 +13,8 @@ from .profiler import Profiler
 from .utils import get_logger
 
 logger = get_logger("pytracer.example")
-
+tracer = PythonTracer()
+tracer.auto_patch_from_config("/root/ebpf_upload/project2721707-301273/configs/trace_cfg.json")
 # 模型路径与输出文件
 MODEL_PATH = "/root/ebpf_upload/project2721707-301273/src/opt-125m"
 OUT_JSON = "python_and_ebpf_layer_traces.json"
