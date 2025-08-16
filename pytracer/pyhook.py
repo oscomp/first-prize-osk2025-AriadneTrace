@@ -101,6 +101,7 @@ def _init_gettid():
         return
     try:
         _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        # x86_64 SYS_gettid number; if different arch adjust accordingly
         _SYS_gettid = 186
     except Exception:
         _libc = None
@@ -125,44 +126,86 @@ class PythonTracer:
     def __init__(self, profiler: Optional[Profiler] = None, default_layer: str = "python"):
         self.profiler = profiler if profiler is not None else Profiler()
         self.default_layer = default_layer
+        # 保存被 patch 的原始函数： key -> (module_obj, attribute_name, original_callable)
         self._patched: Dict[str, Tuple[Any, str, Callable]] = {}
         self._lock = threading.RLock()
 
     def auto_patch_from_config(self, cfg_path: str = None):
-        from .config_loader import load_pytrace_config
-        cfg = load_pytrace_config(cfg_path)
-        modules: Dict[str, list] = cfg.get("modules", {})
-        layer_map: Dict[str, str] = cfg.get("layer_map", {})
-        meta_map: Dict[str, Any] = cfg.get("meta_map", {})
+        # Optional helper: load high-level python patch config (if you implemented config_loader)
+        try:
+            from .config_loader import load_pytrace_config
+            cfg = load_pytrace_config(cfg_path)
+            modules: Dict[str, list] = cfg.get("modules", {}) if cfg else {}
+            layer_map: Dict[str, str] = cfg.get("layer_map", {}) if cfg else {}
+            meta_map: Dict[str, Any] = cfg.get("meta_map", {}) if cfg else {}
+        except Exception:
+            return
 
         for mod_name, funcs in modules.items():
             layer_name = layer_map.get(mod_name, self.default_layer)
-            meta_resolvers = {}
-            for fn in funcs:
-                key = f"{mod_name}.{fn}"
-                meta_fn_name = meta_map.get(key)
-                meta_resolvers[fn] = None
-                if meta_fn_name:
+            # meta_resolver handling simplified: use meta_map by key "module.fn"
+            def make_meta_resolver(module_name, meta_map_inner):
+                def resolver(fn, args, kwargs):
+                    key = f"{module_name}.{getattr(fn, '__name__', '')}"
+                    meta_fn_name = meta_map_inner.get(key)
+                    if not meta_fn_name:
+                        return {}
                     try:
-                        meta_fn = getattr(__import__(__name__), meta_fn_name)
-                        meta_resolvers[fn] = meta_fn
+                        # Try to import a function by name from current package (user can implement)
+                        parts = meta_fn_name.split(":")  # format modulename:callable
+                        if len(parts) == 2:
+                            modp, fnname = parts
+                            m = importlib.import_module(modp)
+                            mf = getattr(m, fnname)
+                            return mf(fn, args, kwargs)
                     except Exception:
-                        pass
+                        return {}
+                    return {}
+                return resolver
 
+            meta_resolver = make_meta_resolver(mod_name, meta_map)
             self.patch_module_functions(
                 module_or_name=mod_name,
                 func_names=funcs,
                 layer=layer_name,
-                meta_resolver=lambda fn, args, kwargs, fns=meta_resolvers: fns.get(fn.__name__, lambda *_: {})(fn, args, kwargs) if fns.get(fn.__name__) else {}
+                meta_resolver=meta_resolver
             )
-
 
     def _update_cbpf_trace_map(self, trace_id_hex: str, tid: int, clear: bool = False):
         global _cbpf_tracer, _cbpf_tracer_ready
         if _cbpf_tracer is None or not _cbpf_tracer_ready:
             return
         trace_prefix = 0 if clear else int(trace_id_hex[:16], 16)
-        _cbpf_tracer.update_trace_id(tid, trace_prefix)
+        try:
+            _cbpf_tracer.update_trace_id(tid, trace_prefix)
+        except Exception:
+            # swallow errors
+            pass
+
+    def _update_cupti_trace_map(self, trace_id_hex: str, tid: int, clear: bool = False):
+        """
+        Try to set/clear trace prefix in cupti_tracer shared map.
+        This uses lazy import so pytracer can run even when cupti_tracer not installed.
+        """
+        try:
+            # lazy import to avoid hard dependency
+            from cupti_tracer.cupti_loader import set_trace_prefix, clear_trace_prefix
+        except Exception:
+            try:
+                # fallback to package-level import if user installed differently
+                from cupti_tracer import set_trace_prefix, clear_trace_prefix  # type: ignore
+            except Exception:
+                return
+
+        try:
+            if clear:
+                clear_trace_prefix(int(tid))
+            else:
+                prefix = int(trace_id_hex[:16], 16)
+                set_trace_prefix(int(tid), int(prefix))
+        except Exception as e:
+            # best-effort
+            logger.debug(f"_update_cupti_trace_map error: {e}")
 
     def _record_start(self, trace_id: str, parent_id: Optional[str], name: str, layer: str, meta: Optional[Dict] = None):
         ts = time.time_ns()
@@ -171,8 +214,14 @@ class PythonTracer:
             import os
             pid = os.getpid()
             tid = gettid()
+            # update cbpf map (if available)
             try:
                 self._update_cbpf_trace_map(trace_id, tid, clear=False)
+            except Exception:
+                pass
+            # update cupti shared map (if available)
+            try:
+                self._update_cupti_trace_map(trace_id, tid, clear=False)
             except Exception:
                 pass
         except Exception:
@@ -184,8 +233,14 @@ class PythonTracer:
         ts = time.time_ns()
         try:
             tid = gettid()
+            # clear cbpf map
             try:
                 self._update_cbpf_trace_map(trace_id, tid, clear=True)
+            except Exception:
+                pass
+            # clear cupti shared map
+            try:
+                self._update_cupti_trace_map(trace_id, tid, clear=True)
             except Exception:
                 pass
         except Exception:

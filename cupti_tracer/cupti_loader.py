@@ -1,100 +1,159 @@
+# cupti_tracer/cupti_loader.py
 import os
-import threading
-import ctypes
 import json
-from typing import Optional, Dict, Any, List
+import fcntl
+import struct
+import errno
+from typing import Optional, Dict, Any
 
-from .config_loader import load_cupti_config
-from pytracer.profiler import Profiler, TraceNode, now_ns
+# default constants — 与 C++ wrapper 需保持一致
+BUCKET_COUNT_DEFAULT = 65536
+ENTRY_SIZE = 16  # 8 bytes key (tid), 8 bytes val (prefix)
 
-# ------------- singleton tracer -------------
-_cupti_tracer: Optional["CuptiTracer"] = None
-_lock = threading.RLock()
+_pid = os.getpid()
+_shm_map_path = None
+_cfg_shm_path = None
+_bucket_count = BUCKET_COUNT_DEFAULT
 
-def get_tracer() -> "CuptiTracer":
-    global _cupti_tracer
-    if _cupti_tracer is None:
-        with _lock:
-            if _cupti_tracer is None:
-                _cupti_tracer = CuptiTracer()
-    return _cupti_tracer
+def _map_file_path(pid: int) -> str:
+    return f"/dev/shm/trace_map_{pid}"
 
-# ------------- main tracer class -------------
-class CuptiTracer:
+def _cfg_file_path(pid: int) -> str:
+    return f"/dev/shm/trace_cfg_{pid}.json"
+
+def init(config_path: str, bucket_count: int = BUCKET_COUNT_DEFAULT):
     """
-    CUPTI tracer interface for Python layer.
-    - Tracks cuda kernel launches, memcpy, and NCCL ops.
-    - Stores TraceNode in provided Profiler.
+    初始化共享映射与在 /dev/shm 中写入配置信息，供 cupti_hook.so 读取。
+    调用方（Python 层）应在进程启动时尽早调用（在 LD_PRELOAD 的 wrapper 第一次执行前尽量就绪）。
     """
-    def __init__(self, profiler: Optional[Profiler] = None):
-        self.profiler = profiler or Profiler()
-        self._lock = threading.RLock()
-        self._current_trace_id: Optional[str] = None
-        self.config: Dict[str, Any] = load_cupti_config()
-        self._attached = False
+    global _shm_map_path, _cfg_shm_path, _bucket_count
+    _bucket_count = bucket_count
+    pid = os.getpid()
+    _shm_map_path = _map_file_path(pid)
+    _cfg_shm_path = _cfg_file_path(pid)
 
-        # 可扩展：CUDA kernel / NCCL op 白名单
-        self.kernels: List[str] = self.config.get("kernels", [])
-        self.nccl_ops: List[str] = self.config.get("nccl_ops", [])
-
-        self._init_hook()
-
-    # ------------------ hook init ------------------
-    def _init_hook(self):
-        """
-        LD_PRELOAD/CUPTI hook shared lib init
-        """
-        # 默认共享库路径，可以从环境变量覆盖
-        lib_path = os.getenv("CUPTI_TRACER_SO", os.path.join(os.path.dirname(__file__), "cupti_hook.so"))
-        if not os.path.exists(lib_path):
-            # 可以先用 make 编译 cupti_hook.cpp
-            return
-
+    # create or resize trace_map file
+    size = _bucket_count * ENTRY_SIZE
+    if not os.path.exists(_shm_map_path):
+        # create and zero-fill
+        fd = os.open(_shm_map_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            self._lib = ctypes.CDLL(lib_path)
-            # 定义 C++ 导出接口
-            self._lib.set_current_trace_id.argtypes = [ctypes.c_char_p]
-            self._lib.set_current_trace_id.restype = None
-            self._attached = True
-        except Exception as e:
-            self._lib = None
-            self._attached = False
+            os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
+    else:
+        fd = os.open(_shm_map_path, os.O_RDWR)
+        try:
+            cur = os.fstat(fd).st_size
+            if cur < size:
+                os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
 
-    # ------------------ trace_id 控制 ------------------
-    def set_trace_id(self, trace_id: str):
-        """
-        Set current trace_id for LD_PRELOAD / CUPTI callback
-        """
-        self._current_trace_id = trace_id
-        if self._attached and self._lib:
-            try:
-                self._lib.set_current_trace_id(trace_id.encode())
-            except Exception:
-                pass
+    # write config copy for C++ wrapper to read
+    cfg = {}
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
 
-    # ------------------ 记录事件 ------------------
-    def record_event(self, name: str, ts_start: Optional[int] = None, ts_end: Optional[int] = None,
-                     meta: Optional[Dict[str, Any]] = None):
-        ts_start = ts_start or now_ns()
-        trace_id = self._current_trace_id or f"cupti_{ts_start}"
-        node = TraceNode(
-            trace_id=trace_id,
-            parent_id=None,
-            layer="cuda",
-            name=name,
-            ts_start=ts_start,
-            ts_end=ts_end,
-            meta=meta or {}
-        )
-        self.profiler.add_node(node)
-        return node
+    cupti_cfg = cfg.get("cupti", {})
+    # Add metadata for C++ wrapper (bucket_count)
+    cupti_cfg["_bucket_count"] = _bucket_count
+    with open(_cfg_shm_path, "w", encoding="utf-8") as f:
+        json.dump(cupti_cfg, f, ensure_ascii=False)
 
-    # ------------------ export ------------------
-    def get_profiler(self) -> Profiler:
-        return self.profiler
+    return {"map_path": _shm_map_path, "cfg_path": _cfg_shm_path}
 
-    def save_json(self, path: str):
-        self.profiler.save_json(path)
 
-    def save_perfetto(self, path: str):
-        self.profiler.save_perfetto(path)
+def _hash_index(tid: int) -> int:
+    return tid % _bucket_count
+
+def set_trace_prefix(tid: int, prefix: int):
+    """写入 tid -> prefix (64-bit)"""
+    if _shm_map_path is None:
+        _shm_map_path = _map_file_path(os.getpid())
+    index = _hash_index(tid)
+    fd = os.open(_shm_map_path, os.O_RDWR)
+    try:
+        # lock region while writing to avoid tearing
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # linear probe to insert
+        size = _bucket_count * ENTRY_SIZE
+        for i in range(_bucket_count):
+            off = ((index + i) % _bucket_count) * ENTRY_SIZE
+            # read 16 bytes
+            os.lseek(fd, off, os.SEEK_SET)
+            data = os.read(fd, ENTRY_SIZE)
+            if len(data) != ENTRY_SIZE:
+                # treat as empty, try to write
+                key = 0
+                val = 0
+            else:
+                key, val = struct.unpack("QQ", data)
+            if key == 0 or key == tid:
+                # write key, val pair
+                packed = struct.pack("QQ", tid, prefix)
+                os.lseek(fd, off, os.SEEK_SET)
+                os.write(fd, packed)
+                return True
+        # table full (unlikely)
+        return False
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+def clear_trace_prefix(tid: int):
+    """把对应 slot 的 key 清零（线性探测找到 tid 即清空）"""
+    if _shm_map_path is None:
+        _shm_map_path = _map_file_path(os.getpid())
+    index = _hash_index(tid)
+    fd = os.open(_shm_map_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for i in range(_bucket_count):
+            off = ((index + i) % _bucket_count) * ENTRY_SIZE
+            os.lseek(fd, off, os.SEEK_SET)
+            data = os.read(fd, ENTRY_SIZE)
+            if len(data) != ENTRY_SIZE:
+                continue
+            key, val = struct.unpack("QQ", data)
+            if key == tid:
+                packed = struct.pack("QQ", 0, 0)
+                os.lseek(fd, off, os.SEEK_SET)
+                os.write(fd, packed)
+                return True
+        return False
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+def read_trace_prefix(tid: int) -> int:
+    """读取 prefix (仅供 Python 层测试/确认)。返回 0 表示无映射。"""
+    if _shm_map_path is None:
+        _shm_map_path = _map_file_path(os.getpid())
+    index = _hash_index(tid)
+    try:
+        fd = os.open(_shm_map_path, os.O_RDONLY)
+    except Exception:
+        return 0
+    try:
+        for i in range(_bucket_count):
+            off = ((index + i) % _bucket_count) * ENTRY_SIZE
+            os.lseek(fd, off, os.SEEK_SET)
+            data = os.read(fd, ENTRY_SIZE)
+            if len(data) != ENTRY_SIZE:
+                continue
+            key, val = struct.unpack("QQ", data)
+            if key == tid:
+                return val
+        return 0
+    finally:
+        os.close(fd)

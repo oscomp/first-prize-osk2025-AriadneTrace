@@ -13,12 +13,17 @@ from .profiler import Profiler
 from .utils import get_logger
 
 logger = get_logger("pytracer.example")
-tracer = PythonTracer()
-tracer.auto_patch_from_config("/root/ebpf_upload/project2721707-301273/configs/trace_cfg.json")
+
 # 模型路径与输出文件
 MODEL_PATH = "/root/ebpf_upload/project2721707-301273/src/opt-125m"
 OUT_JSON = "python_and_ebpf_layer_traces.json"
 OUT_PERFETTO = "python_and_ebpf_layer_perfetto.json"
+
+# 配置文件路径（统一配置，包含 cupti/cbpf/python 等）
+TRACE_CFG_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "configs", "trace_cfg.json")
+if not os.path.exists(TRACE_CFG_PATH):
+    # also try repository-root path
+    TRACE_CFG_PATH = "/root/ebpf_upload/project2721707-301273/configs/trace_cfg.json"
 
 def meta_resolver_vllm(fn, args, kwargs):
     """捕获轻量级元信息，例如输入长度"""
@@ -75,7 +80,28 @@ def main():
     prof = Profiler()
     tracer = PythonTracer(profiler=prof)
 
-    # patch 高层入口
+    # 1) 尽早初始化 cupti_tracer（如果可用）。这样 LD_PRELOAD 的 wrapper 可以读取到 /dev/shm/trace_cfg_<pid>.json 与 map 文件。
+    try:
+        # lazy import cupti loader to avoid hard dependency
+        from cupti_tracer.cupti_loader import init as cupti_init
+        # configure bucket_count: tune as needed. Keep default 65536 for moderate memory usage.
+        bucket_count = 65536
+        if os.path.exists(TRACE_CFG_PATH):
+            cupti_init(TRACE_CFG_PATH, bucket_count=bucket_count)
+            logger.info(f"cupti_tracer initialized with config {TRACE_CFG_PATH}")
+        else:
+            logger.warning(f"trace config not found for cupti init: {TRACE_CFG_PATH}")
+    except Exception as e:
+        logger.info(f"cupti_tracer not available or init failed: {e}")
+
+    # 2) optionally auto-patch from config for high-level python functions (if configured)
+    try:
+        tracer.auto_patch_from_config(TRACE_CFG_PATH)
+    except Exception:
+        # ignore if config loader not present
+        pass
+
+    # 3) patch known vllm specific high-level entry points (keeps backward compatibility)
     patch_high_level(tracer)
 
     # 顶层 trace_id

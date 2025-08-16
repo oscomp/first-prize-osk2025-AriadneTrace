@@ -1,37 +1,70 @@
 {
   "python": {
-    "modules": {
-      "torch.nn.functional": ["linear", "conv2d", "relu", "sigmoid", "softmax"],
-      "torch": ["einsum"]
-    },
-    "layer_map": {
-      "torch.nn.functional": "python",
-      "torch": "python"
-    },
-    "meta_map": {
-      "torch.nn.functional.linear": null,
-      "torch.nn.functional.conv2d": null
+    "patch": {
+      "modules": [
+        {
+          "module": "vllm",
+          "class": "LLM",
+          "functions": ["generate"]
+        },
+        {
+          "module": "vllm.engine.llm_engine",
+          "class": "LLMEngine",
+          "functions": ["step"]
+        },
+        {
+          "module": "vllm.model_executor.model_runner",
+          "class": "ModelRunner",
+          "functions": ["execute_model"]
+        }
+      ]
     }
   },
+
   "cbpf": {
-    "functions": [
-      "torch.nn.functional.linear",
-      "torch.nn.functional.conv2d",
-      "custom_module.my_func"
+    "targets": [
+      {
+        "path": "/root/miniconda3/envs/vllm_310/lib/python3.10/site-packages/vllm/_C.cpython-310-x86_64-linux-gnu.so",
+        "regex": true,
+        "patterns": [
+          "_Z11copy_blocksR.*",
+          "_Z11swap_blocksR.*",
+          "CustomAllreduce.*",
+          "paged_attention.*",
+          "marlin_gemm.*",
+          "aqlm_dequant.*"
+        ]
+      }
     ],
-    "trace_layers": {
-      "cpu": "cbpf"
-    }
+    "pid": -1,
+    "run_seconds": 30,
+    "demangle": true
   },
+
   "cupti": {
-    "kernels": [
-      "cudaLaunchKernel",
-      "cudaMemcpy",
-      "cudaDeviceSynchronize"
+    "enabled": true,
+    "cuda_runtime_libs": [
+      "/usr/local/cuda-11.8/lib64/libcudart.so",
+      "/usr/lib/x86_64-linux-gnu/libcudart.so"
     ],
-    "nccl_ops": [
-      "ncclAllReduce",
-      "ncclBroadcast"
-    ]
+    "hook_functions": {
+      "cudaMalloc": "cudaMalloc",
+      "cudaFree": "cudaFree",
+      "cudaMemcpy": "cudaMemcpy",
+      "cudaMemcpyAsync": "cudaMemcpyAsync",
+      "cudaMemcpyKind": "cudaMemcpyKind",
+      "cudaStreamSynchronize": "cudaStreamSynchronize",
+      "cudaLaunchKernel": "cudaLaunchKernel",
+      "cudaMemset": "cudaMemset"
+    },
+    "log_options": {
+      "events_log": "{outdir}/cupti_events_{pid}.log",
+      "perfetto_log": "{outdir}/cupti_perfetto_{pid}.json",
+      "max_event_size_bytes": 10485760
+    },
+    "shm": {
+      "map_name_prefix": "/trace_map_", 
+      "bucket_count": 65536
+    }
   }
 }
