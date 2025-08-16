@@ -1,4 +1,10 @@
 // cupti_tracer/cupti_hook.cpp
+// LD_PRELOAD wrapper for selected CUDA runtime APIs.
+// Reads /dev/shm/trace_cfg_<pid>.json for log file paths and
+// looks up /dev/shm/trace_map_<pid> for tid->trace_prefix mapping.
+//
+// Build: g++ -std=c++17 -fPIC -shared -o cupti_hook.so cupti_hook.cpp -ldl
+
 #include <dlfcn.h>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -6,7 +12,6 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -19,7 +24,7 @@
 #include <vector>
 #include <cerrno>
 
-#include <cuda_runtime.h>
+#include <cuda_runtime_api.h> // uses enum cudaMemcpyKind etc.
 
 static pid_t g_pid = 0;
 static int g_fd_event = -1;
@@ -33,7 +38,7 @@ static int g_bucket_count = 65536;
 // helper: replace {outdir} in path with environment or default
 static std::string replace_outdir(const std::string &path) {
     const char *env_out = getenv("TRACE_OUTPUT_DIR");
-    std::string outdir = env_out ? std::string(env_out) : "/root/ebpf_upload/project2721707-301273/logs";
+    std::string outdir = env_out ? std::string(env_out) : "/tmp";
     std::string res = path;
     size_t pos = res.find("{outdir}");
     if (pos != std::string::npos) {
@@ -51,7 +56,6 @@ static bool load_cfg_once() {
         g_cfg_path = std::string(buf);
     }
 
-    // open append file descriptors default to tmp
     if (!g_event_path.size()) {
         char eb[128];
         snprintf(eb, sizeof(eb), "/tmp/cupti_events_%d.log", g_pid);
@@ -63,11 +67,9 @@ static bool load_cfg_once() {
         g_perfetto_path = std::string(pb);
     }
 
-    // try to read cfg file
     std::ifstream ifs(g_cfg_path);
     if (ifs.good()) {
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        // crude parse for log paths
         auto find_and_extract = [&](const std::string &key) -> std::string {
             size_t pos = content.find("\"" + key + "\"");
             if (pos == std::string::npos) return "";
@@ -83,7 +85,6 @@ static bool load_cfg_once() {
         if (!ev_path.empty()) g_event_path = replace_outdir(ev_path);
         if (!pf_path.empty()) g_perfetto_path = replace_outdir(pf_path);
 
-        // bucket_count
         size_t pos = content.find("\"_bucket_count\"");
         if (pos != std::string::npos) {
             size_t colon = content.find(":", pos);
@@ -99,14 +100,12 @@ static bool load_cfg_once() {
         }
     }
 
-    // also allow map file path default
     if (!g_map_path.size()) {
         char mb[128];
         snprintf(mb, sizeof(mb), "/dev/shm/trace_map_%d", g_pid);
         g_map_path = std::string(mb);
     }
 
-    // open file descriptors
     if (g_fd_event < 0) {
         g_fd_event = open(g_event_path.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
         if (g_fd_event < 0) perror("open event log");
@@ -122,16 +121,17 @@ static bool load_cfg_once() {
 // get kernel tid
 static inline pid_t gettid_wrap() { return syscall(SYS_gettid); }
 
-// read trace prefix
+// read trace prefix from /dev/shm/trace_map_<pid>
+// table uses entries of 16 bytes: key (u64 tid), val (u64 prefix)
+// simple linear-probing
 static uint64_t lookup_trace_prefix(pid_t tid) {
     if (!g_map_path.size()) return 0;
     int fd = open(g_map_path.c_str(), O_RDONLY);
     if (fd < 0) return 0;
     uint64_t key = 0, val = 0;
     uint64_t bucket = (uint64_t)tid % (uint64_t)g_bucket_count;
-    off_t off = bucket * 16;
     for (uint64_t i = 0; i < (uint64_t)g_bucket_count; ++i) {
-        off = ((bucket + i) % (uint64_t)g_bucket_count) * 16;
+        off_t off = ((bucket + i) % (uint64_t)g_bucket_count) * 16;
         ssize_t r = pread(fd, &key, sizeof(uint64_t), off);
         if (r != sizeof(uint64_t)) continue;
         r = pread(fd, &val, sizeof(uint64_t), off + 8);
@@ -141,6 +141,7 @@ static uint64_t lookup_trace_prefix(pid_t tid) {
             return val;
         }
         if (key == 0) {
+            // empty slot -> not found
             close(fd);
             return 0;
         }
@@ -177,7 +178,7 @@ static inline uint64_t now_ns() {
 }
 
 // memcpyKind helper
-static inline const char* memcpyKindToStr(cudaMemcpyKind k) {
+static inline const char* memcpyKindToStr(enum cudaMemcpyKind k) {
     switch (k) {
         case cudaMemcpyHostToHost: return "H2H";
         case cudaMemcpyHostToDevice: return "H2D";
@@ -188,15 +189,15 @@ static inline const char* memcpyKindToStr(cudaMemcpyKind k) {
     }
 }
 
-// wrapper macro (unchanged)
+// wrapper macro
 #define DEFINE_CUDA_WRAPPER(ret_type, name, proto_args, call_args, make_args_json) \
 extern "C" ret_type name proto_args { \
     static ret_type (*real_##name) proto_args = nullptr; \
     if (!real_##name) { \
         real_##name = (ret_type (*) proto_args)dlsym(RTLD_NEXT, #name); \
+        if (!real_##name) { /* not found, try to fallback silently */ } \
     } \
     uint64_t tstart = now_ns(); \
-    pid_t pid = getpid(); (void)pid; \
     pid_t tid = gettid_wrap(); \
     uint64_t prefix = lookup_trace_prefix(tid); \
     ret_type rc = real_##name call_args; \
@@ -204,19 +205,27 @@ extern "C" ret_type name proto_args { \
     try { \
         std::ostringstream _oss; \
         _oss << "{\"ts_ns\":" << tstart << ",\"dur_ns\":" << (tend - tstart) \
-             << ",\"pid\":" << getpid() << ",\"tid\":" << tid << ",\"name\":\"" #name "\""; \
+             << ",\"pid\":" << getpid() << ",\"tid\":" << tid \
+             << ",\"name\":\"" #name "\""; \
         std::string _jargs = make_args_json; \
         if (!_jargs.empty()) _oss << ",\"args\":" << _jargs; \
-        if (prefix) _oss << ",\"trace_prefix\":\"" << std::hex << prefix << std::dec << "\""; \
+        if (prefix) { \
+            std::ostringstream _hex; _hex << std::hex << prefix; \
+            _oss << ",\"trace_id\":\"" << _hex.str() << std::dec << "\""; \
+        } \
         _oss << ",\"ret\":" << (long long)rc << "}"; \
         write_event_json(_oss.str()); \
         std::ostringstream _pf; \
         _pf << "{\"name\":\"" #name "\",\"cat\":\"cupti\",\"ph\":\"B\",\"ts\":" << (tstart/1000) \
-            << ",\"pid\":" << getpid() << ",\"tid\":" << tid << ",\"args\":{} }"; \
+            << ",\"pid\":" << getpid() << ",\"tid\":" << tid; \
+        if (prefix) { std::ostringstream _hex2; _hex2 << std::hex << prefix; _pf << ",\"trace_id\":\"" << _hex2.str() << std::dec << "\""; } \
+        _pf << ",\"args\":{} }"; \
         write_perfetto_event(_pf.str()); \
         std::ostringstream _pf2; \
         _pf2 << "{\"name\":\"" #name "\",\"cat\":\"cupti\",\"ph\":\"E\",\"ts\":" << (tend/1000) \
-             << ",\"pid\":" << getpid() << ",\"tid\":" << tid << ",\"args\":{} }"; \
+             << ",\"pid\":" << getpid() << ",\"tid\":" << tid; \
+        if (prefix) { std::ostringstream _hex3; _hex3 << std::hex << prefix; _pf2 << ",\"trace_id\":\"" << _hex3.str() << std::dec << "\""; } \
+        _pf2 << ",\"args\":{} }"; \
         write_perfetto_event(_pf2.str()); \
     } catch (...) { } \
     return rc; \

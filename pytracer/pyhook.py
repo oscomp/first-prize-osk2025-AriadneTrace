@@ -10,7 +10,7 @@ import ctypes
 from typing import Optional, Callable, Iterable, List, Any, Dict, Tuple
 
 from .profiler import Profiler, now_ns
-from .context import TraceContext, current_trace_id, current_parent_id, set_current_trace, set_current_trace as _set_current_trace
+from .context import TraceContext, current_trace_id, current_parent_id, set_current_trace
 from .utils import get_logger
 
 logger = get_logger("pytracer.pyhook")
@@ -57,14 +57,12 @@ def _start_cbpf_tracer_async():
     t = threading.Thread(target=_attach_thread, daemon=True, name="cbpf_attach_thread")
     t.start()
 
-# kick off async attach at import time (best-effort)
 _start_cbpf_tracer_async()
 
 # ====== helpers ======
 def new_trace_id() -> str:
     return uuid.uuid4().hex
 
-# NVTX helpers (best effort)
 def nvtx_push(message: str):
     try:
         import torch
@@ -101,7 +99,6 @@ def _init_gettid():
         return
     try:
         _libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        # x86_64 SYS_gettid number; if different arch adjust accordingly
         _SYS_gettid = 186
     except Exception:
         _libc = None
@@ -126,12 +123,10 @@ class PythonTracer:
     def __init__(self, profiler: Optional[Profiler] = None, default_layer: str = "python"):
         self.profiler = profiler if profiler is not None else Profiler()
         self.default_layer = default_layer
-        # 保存被 patch 的原始函数： key -> (module_obj, attribute_name, original_callable)
         self._patched: Dict[str, Tuple[Any, str, Callable]] = {}
         self._lock = threading.RLock()
 
     def auto_patch_from_config(self, cfg_path: str = None):
-        # Optional helper: load high-level python patch config (if you implemented config_loader)
         try:
             from .config_loader import load_pytrace_config
             cfg = load_pytrace_config(cfg_path)
@@ -143,7 +138,6 @@ class PythonTracer:
 
         for mod_name, funcs in modules.items():
             layer_name = layer_map.get(mod_name, self.default_layer)
-            # meta_resolver handling simplified: use meta_map by key "module.fn"
             def make_meta_resolver(module_name, meta_map_inner):
                 def resolver(fn, args, kwargs):
                     key = f"{module_name}.{getattr(fn, '__name__', '')}"
@@ -151,8 +145,7 @@ class PythonTracer:
                     if not meta_fn_name:
                         return {}
                     try:
-                        # Try to import a function by name from current package (user can implement)
-                        parts = meta_fn_name.split(":")  # format modulename:callable
+                        parts = meta_fn_name.split(":")
                         if len(parts) == 2:
                             modp, fnname = parts
                             m = importlib.import_module(modp)
@@ -179,21 +172,14 @@ class PythonTracer:
         try:
             _cbpf_tracer.update_trace_id(tid, trace_prefix)
         except Exception:
-            # swallow errors
             pass
 
     def _update_cupti_trace_map(self, trace_id_hex: str, tid: int, clear: bool = False):
-        """
-        Try to set/clear trace prefix in cupti_tracer shared map.
-        This uses lazy import so pytracer can run even when cupti_tracer not installed.
-        """
         try:
-            # lazy import to avoid hard dependency
             from cupti_tracer.cupti_loader import set_trace_prefix, clear_trace_prefix
         except Exception:
             try:
-                # fallback to package-level import if user installed differently
-                from cupti_tracer import set_trace_prefix, clear_trace_prefix  # type: ignore
+                from cupti_tracer import set_trace_prefix, clear_trace_prefix
             except Exception:
                 return
 
@@ -204,7 +190,6 @@ class PythonTracer:
                 prefix = int(trace_id_hex[:16], 16)
                 set_trace_prefix(int(tid), int(prefix))
         except Exception as e:
-            # best-effort
             logger.debug(f"_update_cupti_trace_map error: {e}")
 
     def _record_start(self, trace_id: str, parent_id: Optional[str], name: str, layer: str, meta: Optional[Dict] = None):
@@ -214,16 +199,8 @@ class PythonTracer:
             import os
             pid = os.getpid()
             tid = gettid()
-            # update cbpf map (if available)
-            try:
-                self._update_cbpf_trace_map(trace_id, tid, clear=False)
-            except Exception:
-                pass
-            # update cupti shared map (if available)
-            try:
-                self._update_cupti_trace_map(trace_id, tid, clear=False)
-            except Exception:
-                pass
+            self._update_cbpf_trace_map(trace_id, tid, clear=False)
+            self._update_cupti_trace_map(trace_id, tid, clear=False)
         except Exception:
             pass
         self.profiler.add_or_finish(trace_id=trace_id, parent_id=parent_id, layer=layer, name=name,
@@ -233,16 +210,8 @@ class PythonTracer:
         ts = time.time_ns()
         try:
             tid = gettid()
-            # clear cbpf map
-            try:
-                self._update_cbpf_trace_map(trace_id, tid, clear=True)
-            except Exception:
-                pass
-            # clear cupti shared map
-            try:
-                self._update_cupti_trace_map(trace_id, tid, clear=True)
-            except Exception:
-                pass
+            self._update_cbpf_trace_map(trace_id, tid, clear=True)
+            self._update_cupti_trace_map(trace_id, tid, clear=True)
         except Exception:
             pass
         self.profiler.finish_node(trace_id, ts)
