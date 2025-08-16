@@ -1,5 +1,13 @@
 # pytracer/example_trace_vllm.py
 import importlib
+import sys
+import os
+
+# 如果直接执行脚本，确保 pytracer 模块在 sys.path 中
+if __name__ == "__main__" and __package__ is None:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    __package__ = "pytracer"
+
 from .pyhook import PythonTracer, new_trace_id, nvtx_mark
 from .profiler import Profiler
 from .utils import get_logger
@@ -70,13 +78,23 @@ def main():
     patch_high_level(tracer)
 
     # 顶层 trace_id
-    from .context import TraceContext
+    try:
+        from .context import TraceContext
+    except ImportError:
+        # fallback for direct script execution
+        from context import TraceContext
+
     top_trace = new_trace_id()
 
     # 使用上下文管理器，自动 enter/exit
     with TraceContext(top_trace, None):
         try:
-            from vllm import LLM, SamplingParams
+            try:
+                from vllm import LLM, SamplingParams
+            except ImportError as e:
+                logger.error(f"Failed to import vLLM: {e}")
+                return
+
             logger.info("Loading vLLM model ...")
             llm = LLM(model=MODEL_PATH)
             params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=32)

@@ -31,10 +31,15 @@ class CPUTracer:
         self.perfetto = []
 
         self.bpf: BPF = None
-        self.tid_to_trace_id: Dict[int, int] = {}  # tid -> trace_id
+        self.tid_to_trace_id: Dict[int, int] = {}  # tid -> trace_id (numeric)
         self.trace_id_map = None  # BPF hash map handle
+        self._attached_count = 0
 
     def _resolve_and_prepare(self):
+        """
+        Fill self.func_map and self.attach_entries based on config targets.
+        Ensures each mangled symbol gets exactly one func_id.
+        """
         next_id = 1
         seen_syms = {}  # mangled -> func_id
 
@@ -47,6 +52,9 @@ class CPUTracer:
             treat_as_regex = bool(t.get("regex", True))
 
             resolved = resolve_symbols(so, patterns, treat_as_regex)
+            logger.info(f"Resolved {len(resolved)} symbols for {so} (patterns={patterns})")
+            for s in resolved[:20]:
+                logger.debug(f"  resolved symbol: {s}")
             if not resolved:
                 logger.warning(f"No symbols resolved for {so} with patterns={patterns}")
                 continue
@@ -61,6 +69,7 @@ class CPUTracer:
                     self.func_map[func_id] = (sym, pretty)
                     next_id += 1
 
+                # For each resolved symbol we will attach both entry and return probes later
                 self.attach_entries.append((so, sym, func_id))
 
         if not self.attach_entries:
@@ -72,6 +81,7 @@ class CPUTracer:
         base_path = os.path.join(os.path.dirname(__file__), "bpf_program.c")
         base = open(base_path, "r", encoding="utf-8").read()
 
+        # generate one entry/ret pair per func_id (iterate func_map keys to avoid duplicates)
         code_blocks = []
         for func_id in sorted(self.func_map.keys()):
             block = f"""
@@ -117,20 +127,29 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
         return base + "\n".join(code_blocks)
 
     def _attach_all(self):
+        # Build BPF text and compile
         bpf_text = self._build_bpf_text()
         try:
             self.bpf = BPF(text=bpf_text, cflags=["-Wno-macro-redefined", "-w"])
         except Exception as e:
             logger.error("Failed to compile BPF program. Compiler output follows.")
             logger.error(traceback.format_exc())
+            # write generated C for offline inspection
             dump_path = os.path.join(os.getcwd(), "cbpf_generated.c")
-            with open(dump_path, "w", encoding="utf-8") as f:
-                f.write(bpf_text)
-            logger.error(f"Wrote generated BPF C to {dump_path} for debugging.")
+            try:
+                with open(dump_path, "w", encoding="utf-8") as f:
+                    f.write(bpf_text)
+                logger.error(f"Wrote generated BPF C to {dump_path} for debugging.")
+            except Exception:
+                pass
             raise
 
         # 保存 BPF map handle，用于 Python 层更新 trace_id
-        self.trace_id_map = self.bpf.get_table("trace_id_map")
+        try:
+            self.trace_id_map = self.bpf.get_table("trace_id_map")
+        except Exception:
+            self.trace_id_map = None
+            logger.warning("trace_id_map not found in compiled BPF")
 
         attached = 0
         for so, sym, func_id in self.attach_entries:
@@ -138,6 +157,7 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
                 self.bpf.attach_uprobe(name=so, sym=sym, fn_name=f"uprobe_entry_{func_id}", pid=self.pid_filter)
                 self.bpf.attach_uretprobe(name=so, sym=sym, fn_name=f"uretprobe_entry_{func_id}", pid=self.pid_filter)
                 attached += 1
+                self._attached_count += 1
                 logger.info(f"Attached {sym} in {so} as func_id={func_id}")
             except Exception as e:
                 logger.warning(f"Failed to attach symbol {sym} in {so}: {e}")
@@ -160,7 +180,14 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
             ev = ctypes.cast(data, ctypes.POINTER(Event)).contents
             self._handle_event(ev)
 
-        self.bpf["events"].open_perf_buffer(on_event)
+        try:
+            self.bpf["events"].open_perf_buffer(on_event)
+        except Exception as e:
+            logger.warning(f"Failed to open perf buffer: {e}")
+
+    def is_ready(self) -> bool:
+        """Returns True if BPF compilation + attach succeeded and trace map created."""
+        return (self.trace_id_map is not None) and (self._attached_count > 0)
 
     def _handle_event(self, ev):
         ts_us = us_time_from_ns(ev.ts)
@@ -170,8 +197,8 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
         pid, tid = int(ev.pid), int(ev.tid)
         comm = ev.comm.split(b"\x00", 1)[0].decode("utf-8", "ignore")
 
-        # trace_id 从 eBPF map 获取
-        trace_id = ev.trace_hash
+        # trace_id 从 eBPF map 获取（来自 trace_hash）
+        trace_id = int(ev.trace_hash)
         args = {}
         if trace_id:
             args["trace_id"] = f"{trace_id:016x}"
@@ -187,6 +214,7 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
             "symbol": mangled,
             "pretty": pretty,
             "phase": phase,
+            "trace_hash": trace_id,
         })
 
         # perfetto
@@ -208,7 +236,8 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
         t0 = time.time()
         try:
             while True:
-                self.bpf.perf_buffer_poll(timeout=100)
+                if self.bpf is not None:
+                    self.bpf.perf_buffer_poll(timeout=100)
                 if (time.time() - t0) > self.exit_after_sec:
                     break
         except KeyboardInterrupt:
@@ -223,16 +252,28 @@ int uretprobe_entry_{func_id}(struct pt_regs *ctx) {{
         logger.info(f"Saved perfetto   -> {PERFETTO_JSON}")
 
     def update_trace_id(self, tid: int, trace_id: int):
-        """Python 层调用，更新 tid 对应的 trace_id 到 eBPF map"""
+        """Python 层调用，更新 tid 对应的 trace_id 到 eBPF map (trace_id is numeric 64-bit prefix)."""
         if not self.trace_id_map:
             logger.warning("BPF map not initialized yet.")
             return
 
         key = ctypes.c_uint(tid)
-        if trace_id == 0:
-            self.trace_id_map.__delitem__(key)
-            self.tid_to_trace_id.pop(tid, None)
-        else:
-            val = ctypes.c_ulonglong(trace_id)
-            self.trace_id_map[key] = val
-            self.tid_to_trace_id[tid] = trace_id
+        try:
+            if trace_id == 0:
+                # delete key if present
+                try:
+                    del self.trace_id_map[key]
+                except Exception:
+                    # map deletion may raise KeyError or OSError
+                    try:
+                        self.trace_id_map.pop(key)
+                    except Exception:
+                        pass
+                self.tid_to_trace_id.pop(tid, None)
+            else:
+                val = ctypes.c_ulonglong(trace_id)
+                self.trace_id_map[key] = val
+                self.tid_to_trace_id[tid] = trace_id
+        except Exception as e:
+            logger.warning(f"update_trace_id failed: {e}")
+            logger.debug(traceback.format_exc())

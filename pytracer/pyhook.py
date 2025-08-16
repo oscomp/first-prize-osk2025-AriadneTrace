@@ -1,72 +1,151 @@
 # pytracer/pyhook.py
+import os
 import uuid
 import functools
 import importlib
+import inspect
 import threading
 import time
-from typing import Optional, Callable, Iterable, Any, Dict
-import os
+import ctypes
+from typing import Optional, Callable, Iterable, List, Any, Dict, Tuple
 
 from .profiler import Profiler, now_ns
-from .context import current_trace_id, TraceContext
+from .context import TraceContext, current_trace_id, current_parent_id, set_current_trace, set_current_trace as _set_current_trace
 from .utils import get_logger
-from cbpf_tracer.tracer import CPUTracer
-
-# 初始化 cbpf tracer 单例
-config_path = os.environ.get(
-    "CBPF_CONFIG_PATH",
-    "/root/ebpf_upload/project2721707-301273/cbpf_tracer/config.json"
-)
-_cbpf_tracer = CPUTracer(config_path)
-_cbpf_tracer._attach_all()
 
 logger = get_logger("pytracer.pyhook")
 
+# ====== cbpf tracer singleton (lazy init, attach in background) ======
+_cbpf_tracer: Optional[Any] = None
+_cbpf_tracer_ready: bool = False
+
+def _start_cbpf_tracer_async():
+    global _cbpf_tracer, _cbpf_tracer_ready
+    try:
+        import cbpf_tracer
+        from cbpf_tracer.tracer import CPUTracer
+    except Exception as e:
+        logger.info(f"cbpf_tracer package not available: {e}")
+        return
+
+    _cbpf_pkg_dir = os.path.dirname(cbpf_tracer.__file__)
+    _cbpf_default_cfg = os.path.join(_cbpf_pkg_dir, "config.json")
+    if not os.path.exists(_cbpf_default_cfg):
+        _cbpf_default_cfg = os.path.join(os.getcwd(), "cbpf_tracer", "config.json")
+
+    try:
+        _cbpf_tracer = CPUTracer(_cbpf_default_cfg)
+    except Exception as e:
+        logger.warning(f"cbpf tracer init failed: {e}")
+        _cbpf_tracer = None
+        return
+
+    def _attach_thread():
+        global _cbpf_tracer, _cbpf_tracer_ready
+        try:
+            logger.info("cbpf tracer: starting resolve+attach in background thread")
+            _cbpf_tracer._resolve_and_prepare()
+            _cbpf_tracer._attach_all()
+            _cbpf_tracer_ready = getattr(_cbpf_tracer, "trace_id_map", None) is not None
+            logger.info(f"cbpf tracer: attach thread finished. ready={_cbpf_tracer_ready}")
+        except Exception as e:
+            logger.warning(f"cbpf tracer attach failed in background thread: {e}")
+            logger.debug("traceback: ", exc_info=True)
+            _cbpf_tracer = None
+            _cbpf_tracer_ready = False
+
+    t = threading.Thread(target=_attach_thread, daemon=True, name="cbpf_attach_thread")
+    t.start()
+
+# kick off async attach at import time (best-effort)
+_start_cbpf_tracer_async()
+
+# ====== helpers ======
 def new_trace_id() -> str:
     return uuid.uuid4().hex
 
-# ---------------- NVTX helpers (optional) ----------------
+# NVTX helpers (best effort)
 def nvtx_push(message: str):
     try:
         import torch
-        nvtx = torch.cuda.nvtx
-        nvtx.range_push(message)
+        if torch.cuda.is_available():
+            import torch.cuda.nvtx as nvtx
+            nvtx.range_push(message)
     except Exception:
         pass
 
 def nvtx_pop():
     try:
         import torch
-        nvtx = torch.cuda.nvtx
-        nvtx.range_pop()
+        if torch.cuda.is_available():
+            import torch.cuda.nvtx as nvtx
+            nvtx.range_pop()
     except Exception:
         pass
 
 def nvtx_mark(message: str):
     try:
         import torch
-        nvtx = torch.cuda.nvtx
-        nvtx.mark(message)
+        if torch.cuda.is_available():
+            import torch.cuda.nvtx as nvtx
+            nvtx.mark(message)
     except Exception:
         pass
 
-# ---------------- PythonTracer ----------------
+# ====== gettid syscall helper ======
+_libc = None
+_SYS_gettid = None
+def _init_gettid():
+    global _libc, _SYS_gettid
+    if _libc is not None:
+        return
+    try:
+        _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        _SYS_gettid = 186
+    except Exception:
+        _libc = None
+        _SYS_gettid = None
+
+def gettid() -> int:
+    _init_gettid()
+    try:
+        if _libc is not None and _SYS_gettid is not None:
+            tid = _libc.syscall(_SYS_gettid)
+            if isinstance(tid, int) and tid != 0:
+                return int(tid)
+    except Exception:
+        pass
+    import threading
+    if hasattr(threading, "get_native_id"):
+        return threading.get_native_id()
+    return threading.get_ident()
+
+# ====== tracer class ======
 class PythonTracer:
     def __init__(self, profiler: Optional[Profiler] = None, default_layer: str = "python"):
         self.profiler = profiler if profiler is not None else Profiler()
         self.default_layer = default_layer
-        self._patched: Dict[str, Any] = {}
+        self._patched: Dict[str, Tuple[Any, str, Callable]] = {}
         self._lock = threading.RLock()
+
+    def _update_cbpf_trace_map(self, trace_id_hex: str, tid: int, clear: bool = False):
+        global _cbpf_tracer, _cbpf_tracer_ready
+        if _cbpf_tracer is None or not _cbpf_tracer_ready:
+            return
+        trace_prefix = 0 if clear else int(trace_id_hex[:16], 16)
+        _cbpf_tracer.update_trace_id(tid, trace_prefix)
 
     def _record_start(self, trace_id: str, parent_id: Optional[str], name: str, layer: str, meta: Optional[Dict] = None):
         ts = time.time_ns()
         pid, tid = None, None
         try:
+            import os
             pid = os.getpid()
-            tid = threading.get_native_id() if hasattr(threading, "get_native_id") else threading.get_ident()
-            # 更新 cbpf trace_id map
-            if _cbpf_tracer is not None:
-                _cbpf_tracer.update_trace_id(tid, int(trace_id[:16], 16))
+            tid = gettid()
+            try:
+                self._update_cbpf_trace_map(trace_id, tid, clear=False)
+            except Exception:
+                pass
         except Exception:
             pass
         self.profiler.add_or_finish(trace_id=trace_id, parent_id=parent_id, layer=layer, name=name,
@@ -75,9 +154,11 @@ class PythonTracer:
     def _record_end(self, trace_id: str):
         ts = time.time_ns()
         try:
-            tid = threading.get_native_id() if hasattr(threading, "get_native_id") else threading.get_ident()
-            if _cbpf_tracer is not None:
-                _cbpf_tracer.update_trace_id(tid, 0)  # 结束时清空
+            tid = gettid()
+            try:
+                self._update_cbpf_trace_map(trace_id, tid, clear=True)
+            except Exception:
+                pass
         except Exception:
             pass
         self.profiler.finish_node(trace_id, ts)
@@ -90,14 +171,13 @@ class PythonTracer:
 
             @functools.wraps(fn)
             def wrapped(*args, **kwargs):
-                parent = kwargs.pop("_parent_trace_id", current_trace_id())
-                trace_id = new_trace_id() if parent is None else new_trace_id()
+                parent = kwargs.pop("_parent_trace_id", None) or current_trace_id()
+                trace_id = new_trace_id()
                 try:
                     meta = meta_resolver(fn, args, kwargs) if meta_resolver else {}
                 except Exception as e:
                     logger.debug(f"meta_resolver error: {e}")
                     meta = {}
-
                 self._record_start(trace_id, parent, fn_name, layer_name, meta)
                 ctx = TraceContext(trace_id, parent)
                 ctx.__enter__()
@@ -116,7 +196,6 @@ class PythonTracer:
                         pass
                     self._record_end(trace_id)
                     ctx.__exit__(None, None, None)
-
             return wrapped
         return decorator
 
@@ -141,12 +220,12 @@ class PythonTracer:
             if not callable(orig):
                 continue
             wrapped = self.trace_function(orig, name, layer_name, meta_resolver)
-            key = f"{module.__name__}.{name}"
+            key = f"{getattr(module, '__name__', str(type(module)))}.{name}"
             with self._lock:
                 if key in self._patched:
                     logger.debug(f"{key} already patched")
                     continue
-                self._patched[key] = orig
+                self._patched[key] = (module, name, orig)
                 setattr(module, name, wrapped)
             logger.info(f"patched {key}")
             patched.append((key, orig))
@@ -158,7 +237,6 @@ class PythonTracer:
             module = importlib.import_module(module_or_name)
         else:
             module = module_or_name
-
         patched = []
         for name, obj in vars(module).items():
             if callable(obj) and predicate(name, obj):
@@ -167,11 +245,9 @@ class PythonTracer:
 
     def restore_all(self):
         with self._lock:
-            for key, orig in list(self._patched.items()):
+            for key, (module_obj, attr_name, orig) in list(self._patched.items()):
                 try:
-                    modname, funcname = key.rsplit(".", 1)
-                    mod = importlib.import_module(modname)
-                    setattr(mod, funcname, orig)
+                    setattr(module_obj, attr_name, orig)
                     logger.info(f"restored {key}")
                 except Exception as e:
                     logger.error(f"restore failed {key}: {e}")
