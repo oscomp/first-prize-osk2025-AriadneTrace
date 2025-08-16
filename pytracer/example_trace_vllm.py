@@ -87,7 +87,12 @@ def main():
         # configure bucket_count: tune as needed. Keep default 65536 for moderate memory usage.
         bucket_count = 65536
         if os.path.exists(TRACE_CFG_PATH):
-            cupti_init(TRACE_CFG_PATH, bucket_count=bucket_count)
+            cupti_init(
+                TRACE_CFG_PATH,
+                bucket_count=bucket_count,
+                log_dir='/root/ebpf_upload/project2721707-301273/logs',   # log 文件目录
+                json_dir='/root/ebpf_upload/project2721707-301273'         # perfetto json 目录
+            )
             logger.info(f"cupti_tracer initialized with config {TRACE_CFG_PATH}")
         else:
             logger.warning(f"trace config not found for cupti init: {TRACE_CFG_PATH}")

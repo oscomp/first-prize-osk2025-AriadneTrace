@@ -58,8 +58,8 @@
       "cudaMemset": "cudaMemset"
     },
     "log_options": {
-      "events_log": "{outdir}/cupti_events_{pid}.log",
-      "perfetto_log": "{outdir}/cupti_perfetto_{pid}.json",
+      "events_log": "/root/ebpf_upload/project2721707-301273/cupti_events_{pid}.log",
+      "perfetto_log": "/root/ebpf_upload/project2721707-301273/cupti_perfetto_{pid}.json",
       "max_event_size_bytes": 10485760
     },
     "shm": {

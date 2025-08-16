@@ -21,7 +21,7 @@ def _map_file_path(pid: int) -> str:
 def _cfg_file_path(pid: int) -> str:
     return f"/dev/shm/trace_cfg_{pid}.json"
 
-def init(config_path: str, bucket_count: int = BUCKET_COUNT_DEFAULT):
+# def init(config_path: str, bucket_count: int = BUCKET_COUNT_DEFAULT):
     """
     初始化共享映射与在 /dev/shm 中写入配置信息，供 cupti_hook.so 读取。
     调用方（Python 层）应在进程启动时尽早调用（在 LD_PRELOAD 的 wrapper 第一次执行前尽量就绪）。
@@ -63,6 +63,68 @@ def init(config_path: str, bucket_count: int = BUCKET_COUNT_DEFAULT):
     cupti_cfg["_bucket_count"] = _bucket_count
     with open(_cfg_shm_path, "w", encoding="utf-8") as f:
         json.dump(cupti_cfg, f, ensure_ascii=False)
+
+    return {"map_path": _shm_map_path, "cfg_path": _cfg_shm_path}
+def init(config_path: str,
+         bucket_count: int = BUCKET_COUNT_DEFAULT,
+         log_dir: Optional[str] = None,
+         json_dir: Optional[str] = None):
+    """
+    初始化共享映射与在 /dev/shm 中写入配置信息，供 cupti_hook.so 读取。
+    log_dir: cupti_events log 输出目录
+    json_dir: cupti_perfetto json 输出目录
+    """
+    global _shm_map_path, _cfg_shm_path, _bucket_count
+    _bucket_count = bucket_count
+    pid = os.getpid()
+    _shm_map_path = _map_file_path(pid)
+    _cfg_shm_path = _cfg_file_path(pid)
+
+    # create or resize trace_map file
+    size = _bucket_count * ENTRY_SIZE
+    if not os.path.exists(_shm_map_path):
+        fd = os.open(_shm_map_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
+    else:
+        fd = os.open(_shm_map_path, os.O_RDWR)
+        try:
+            cur = os.fstat(fd).st_size
+            if cur < size:
+                os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
+
+    # load original config
+    cfg = {}
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
+
+    cupti_cfg = cfg.get("cupti", {})
+
+    # 替换 log 路径
+    if "log_options" in cupti_cfg:
+        logs = cupti_cfg["log_options"]
+        pid_str = str(pid)
+        if log_dir:
+            logs["events_log"] = os.path.join(log_dir, f"cupti_events_{pid_str}.log")
+        if json_dir:
+            logs["perfetto_log"] = os.path.join(json_dir, f"cupti_perfetto_{pid_str}.json")
+
+    # Add metadata for C++ wrapper (bucket_count)
+    cupti_cfg["_bucket_count"] = _bucket_count
+
+    # 写回 /dev/shm/trace_cfg_<pid>.json
+    with open(_cfg_shm_path, "w", encoding="utf-8") as f:
+        json.dump(cupti_cfg, f, ensure_ascii=False)
+
+    print(f"[INFO] Final events_log: {cupti_cfg.get('log_options', {}).get('events_log')}")
+    print(f"[INFO] Final perfetto_log: {cupti_cfg.get('log_options', {}).get('perfetto_log')}")
 
     return {"map_path": _shm_map_path, "cfg_path": _cfg_shm_path}
 
