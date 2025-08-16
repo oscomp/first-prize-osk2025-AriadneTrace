@@ -1,481 +1,471 @@
 #!/usr/bin/env python3
 """
-aggregate/aggregate_trace_all.py
+aggregate_trace_all.py
 
-将 Python 层 trace (json of TraceNode list)、perfetto events (json)、
-以及 cupti perfetto/jsonl 日志 合并成时间线，并尝试根据 trace_prefix 关联到 Python 的完整 trace_id。
+Aggregate and link traces from:
+ - Python / cbpf trace JSON (list of trace nodes with trace_id / parent_id / ts_start/ts_end)
+ - Perfetto JSON(s) (list of perfetto-style events)
+ - cupti JSON(s) (may be full JSON or newline-delimited JSON objects)
 
-输出 CSV 格式的时间线（按微秒排序），列如下：
-  ts_us, layer, name, ph, pid, tid, trace_id, trace_prefix, parent_id, dur_us, args_json
+Output: CSV with one line per event including matched python node and reconstructed chain.
 
-兼容输入格式：
- - python_cbpf_json: JSON array of nodes (each has trace_id, parent_id, layer, name, ts_start, ts_end, pid, tid, meta)
- - perfetto json: either a JSON array of events, or {"traceEvents": [...]}
- - cupti json: either JSONL (每行一个 JSON 对象)，或 JSON array；每个对象可能自带 "trace_id" 字段（hex 16）或无
-
-关联策略：
- - 从 python nodes 中收集 map: prefix_hex (first 16 hex chars of trace_id) -> trace_id
- - 对每个 perfetto/cupti event，如果带 trace_id (hex) 就取其 prefix (normalize) 去映射 python trace_id
- - 如果 event 没带 trace_id，但 pid/tid 与某个 python node 的 pid/tid 且时间范围包含 event 时间，也会尝试匹配（best-effort）
-
-要求：
- - Python 环境自带 json/csv/argparse 等库即可
+Usage examples:
+python aggregate_trace_all.py \
+  --python_cbpf_json python_and_ebpf_layer_traces.json \
+  --perfetto_jsons python_and_ebpf_layer_perfetto.json \
+  --cupti_jsons cupti_perfetto_3737036.json \
+  --out full_trace_chain.csv
 """
 
 import json
+import argparse
 import csv
 import os
 import sys
-import argparse
-from typing import List, Dict, Any, Optional
-from datetime import datetime
+from typing import List, Dict, Any, Optional, Tuple
+from datetime import datetime, timezone
 
-def load_json_flexible(path: str):
+# ---- Helpers to load various JSON-ish formats ----
+def load_json_flexible(path: str) -> Any:
     """
-    尝试加载常规 JSON 文件：
-     - JSON array -> 返回 array
-     - JSON object -> 返回 object
-    如果解析失败则抛出 JSONDecodeError。
+    Try to load a file as JSON. If it fails (Extra data), attempt:
+      - If file looks like newline-delimited JSON objects -> parse per-line
+      - If file content is a raw list on multiple lines, attempt json.load again
+      - Otherwise raise
+    Returns parsed Python object (list/dict)
     """
-    with open(path, "r", encoding="utf-8") as f:
-        text = f.read().strip()
-        if not text:
-            return None
-        # try parse full text
-        return json.loads(text)
-
-def load_json_lines(path: str) -> List[Dict[str, Any]]:
-    """
-    载入 JSONL 或多 JSON object 的文件：
-    - 尝试直接作为 JSON 加载（会返回 list 或 dict）
-    - 如果失败，按行解析 JSON（跳过空行）
-    - 返回解析到的 JSON 对象列表
-    """
-    results = []
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
-        text_strip = text.strip()
-        if not text_strip:
-            return []
-        # first try parse entire content
-        try:
-            obj = json.loads(text_strip)
-            if isinstance(obj, list):
-                return obj
-            # if it's object with "traceEvents", return that list
-            if isinstance(obj, dict):
-                # common perfetto wrapper
-                if "traceEvents" in obj and isinstance(obj["traceEvents"], list):
-                    return obj["traceEvents"]
-                # else if top-level dict of a single event, wrap it
-                return [obj]
-        except json.JSONDecodeError:
-            # fallback to line-by-line
-            pass
-
-    # line by line parse
-    with open(path, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                results.append(obj)
-            except json.JSONDecodeError:
-                # try to fix common trailing commas or combined JSON objects separated by newline?
-                # If fail, skip that line but print a debug hint
-                print(f"[WARN] skipping unparsable JSON line {i} in {path}", file=sys.stderr)
-                continue
-    return results
-
-def normalize_prefix_hex(val) -> Optional[str]:
-    """
-    输入可能是：
-      - hex string like "ff9e4b4d5ff64f36"
-      - numeric (int)
-    输出：lowercase 16-char hex string without '0x'，如果不能解析返回 None。
-    """
-    if val is None:
+    text_stripped = text.strip()
+    if not text_stripped:
         return None
-    # numeric
-    if isinstance(val, int):
-        return f"{val:016x}"
-    if isinstance(val, str):
-        s = val.strip().lower()
-        # remove 0x
-        if s.startswith("0x"):
-            s = s[2:]
-        # if it's long, take rightmost or leftmost? We expect prefix is 16 hex chars (most examples show 16)
-        # If user wrote full trace_id, use first 16 chars
-        if len(s) >= 16:
-            return s[:16]
-        # if short, left-pad
+    # Try normal load
+    try:
+        return json.loads(text_stripped)
+    except json.JSONDecodeError as e:
+        # Try line-delimited JSON (each line a full JSON object)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        objs = []
+        success_all = True
+        for ln in lines:
+            try:
+                objs.append(json.loads(ln))
+            except Exception:
+                success_all = False
+                break
+        if success_all and objs:
+            return objs
+        # Try wrapping with [ ... ] by joining lines with commas (last resort)
         try:
-            i = int(s, 16)
-            return f"{i:016x}"
+            joined = "[" + ",".join(lines) + "]"
+            return json.loads(joined)
         except Exception:
-            return None
-    return None
+            # give up
+            raise
 
-def ts_from_event(event: Dict[str, Any]) -> Optional[int]:
+# ---- Load python trace nodes ----
+def load_python_nodes(path: str) -> List[Dict[str, Any]]:
     """
-    获取事件的时间戳，返回 microseconds (int) 统一单位
-    支持字段： 'ts' (us), 'ts_us', 'ts_ns' (ns -> convert), 'ts_ns' inside root
+    Expect path to contain list of trace nodes as produced by pytracer.profiler.save_json.
+    Each node: trace_id, parent_id, layer, name, ts_start (ns), ts_end (ns), pid, tid, meta
     """
+    data = load_json_flexible(path)
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        # maybe wrapped; try to find list
+        # if e.g. {"nodes": [...]}
+        for v in data.values():
+            if isinstance(v, list):
+                data = v
+                break
+    if not isinstance(data, list):
+        raise ValueError(f"python_cbpf_json not a list: {path}")
+    return data
+
+# ---- Perfetto loader / normalizer ----
+def load_perfetto_events(path: str) -> List[Dict[str, Any]]:
+    """
+    Load perfetto events file. Accept either a plain list (JSON) or dict with "traceEvents" key,
+    or newline-delimited JSON objects.
+    Each perfetto event should have fields like: name, cat, ph, ts (us), pid, tid, args
+    """
+    data = load_json_flexible(path)
+    if data is None:
+        return []
+    # If it's a dict with "traceEvents"
+    if isinstance(data, dict) and "traceEvents" in data:
+        evs = data["traceEvents"]
+    elif isinstance(data, list):
+        evs = data
+    elif isinstance(data, dict):
+        # single perfetto event?
+        evs = [data]
+    else:
+        raise ValueError(f"Unsupported perfetto file format: {path}")
+    # Ensure each event has ts (us)
+    normalized = []
+    for e in evs:
+        if not isinstance(e, dict):
+            continue
+        # Some perfetto outputs use "ts" or "ts" as microseconds. Keep as is.
+        if "ts" not in e and "ts_us" in e:
+            e["ts"] = e["ts_us"]
+        normalized.append(e)
+    return normalized
+
+# ---- cupti loader (line-delimited or full JSON) ----
+def load_cupti_events(path: str) -> List[Dict[str, Any]]:
+    """
+    cupti outputs may be newline-delimited JSON or a JSON list. Use flexible loader.
+    cupti perfetto-like logs may include top-level keys like name, cat, ph, ts, pid, tid, trace_id.
+    """
+    data = load_json_flexible(path)
+    if data is None:
+        return []
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        # Could be a perfetto wrapper, or single event
+        if "traceEvents" in data:
+            return data["traceEvents"]
+        else:
+            return [data]
+    raise ValueError(f"Unsupported cupti format: {path}")
+
+# ---- Utilities ----
+def ns_to_us(ns: int) -> int:
+    return int(ns // 1000)
+
+def iso_from_us(us: int) -> str:
+    dt = datetime.fromtimestamp(us / 1_000_000.0, tz=timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+# ---- Core aggregation logic ----
+class TraceIndex:
+    def __init__(self, python_nodes: List[Dict[str, Any]]):
+        # map full trace_id -> node dict
+        self.nodes_by_id: Dict[str, Dict[str, Any]] = {}
+        # map prefix (first 16 hex chars) -> list of nodes (sorted by ts_start_us)
+        self.prefix_index: Dict[str, List[Dict[str, Any]]] = {}
+        # also index by (pid, tid) for fallback by timestamp
+        self.pid_tid_index: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+
+        for n in python_nodes:
+            # Basic normalization
+            tid = n.get("tid")
+            pid = n.get("pid")
+            trace_id = n.get("trace_id") or n.get("trace") or n.get("id")
+            if not trace_id:
+                continue
+            parent_id = n.get("parent_id")
+            ts_start_ns = n.get("ts_start") or n.get("ts") or 0
+            ts_end_ns = n.get("ts_end") or None
+            n["_ts_start_us"] = ns_to_us(int(ts_start_ns))
+            n["_ts_end_us"] = ns_to_us(int(ts_end_ns)) if ts_end_ns else None
+            # store
+            self.nodes_by_id[trace_id] = n
+            prefix = trace_id[:16]
+            self.prefix_index.setdefault(prefix, []).append(n)
+            if pid is not None and tid is not None:
+                self.pid_tid_index.setdefault((int(pid), int(tid)), []).append(n)
+
+        # sort lists by start time
+        for k in self.prefix_index:
+            self.prefix_index[k].sort(key=lambda x: x["_ts_start_us"])
+        for k in self.pid_tid_index:
+            self.pid_tid_index[k].sort(key=lambda x: x["_ts_start_us"])
+
+    def find_by_prefix_and_time(self, prefix: str, ts_us: int) -> Optional[Dict[str, Any]]:
+        """
+        Given a prefix hex (string) and event ts_us, return the best matching node:
+        - prefer node whose [start,end] interval contains ts_us
+        - otherwise choose the node with the latest start <= ts_us
+        - otherwise choose the nearest node by start time
+        """
+        if not prefix:
+            return None
+        arr = self.prefix_index.get(prefix)
+        if not arr:
+            return None
+        # first pass: find enclosing interval
+        for n in arr:
+            s = n["_ts_start_us"]
+            e = n["_ts_end_us"]
+            if e is not None and s <= ts_us <= e:
+                return n
+        # second: latest start <= ts_us
+        cand = None
+        for n in arr:
+            if n["_ts_start_us"] <= ts_us:
+                cand = n
+        if cand:
+            return cand
+        # third: nearest by start
+        nearest = min(arr, key=lambda x: abs(x["_ts_start_us"] - ts_us))
+        return nearest
+
+    def find_by_pid_tid_and_time(self, pid: int, tid: int, ts_us: int) -> Optional[Dict[str, Any]]:
+        arr = self.pid_tid_index.get((pid, tid))
+        if not arr:
+            return None
+        # same heuristic
+        for n in arr:
+            s = n["_ts_start_us"]
+            e = n["_ts_end_us"]
+            if e is not None and s <= ts_us <= e:
+                return n
+        cand = None
+        for n in arr:
+            if n["_ts_start_us"] <= ts_us:
+                cand = n
+        if cand:
+            return cand
+        return min(arr, key=lambda x: abs(x["_ts_start_us"] - ts_us))
+
+    def chain_from_node(self, node: Dict[str, Any], max_depth: int = 128) -> Tuple[List[str], List[str]]:
+        """
+        Walk parent_id pointers upward to build chain of (name, trace_id).
+        Returns (names_list, trace_ids_list) from root -> node.
+        """
+        names = []
+        ids = []
+        cur = node
+        depth = 0
+        while cur is not None and depth < max_depth:
+            tid = cur.get("trace_id")
+            names.append(cur.get("name", ""))
+            ids.append(tid)
+            parent = cur.get("parent_id")
+            if not parent:
+                break
+            cur = self.nodes_by_id.get(parent)
+            depth += 1
+        # currently this walks upwards from node -> root; reverse to root->node
+        names.reverse()
+        ids.reverse()
+        return names, ids
+
+# ---- Event processing and output ----
+def normalize_event_ts(event: Dict[str, Any]) -> Optional[int]:
+    """
+    Ensure event has microsecond timestamp as int in 'ts_us'.
+    Accepts 'ts' (us), 'ts_us', or for raw cbpf events 'ts_ns' (ns).
+    """
+    if event is None:
+        return None
     if "ts" in event and isinstance(event["ts"], (int, float)):
         return int(event["ts"])
     if "ts_us" in event and isinstance(event["ts_us"], (int, float)):
         return int(event["ts_us"])
     if "ts_ns" in event and isinstance(event["ts_ns"], (int, float)):
-        return int(event["ts_ns"] // 1000)
-    # some cupti raw logs used "ts_ns" or "ts_us" keys but might be under nested 'args'
-    if "ts_ns" in event:
+        return ns_to_us(int(event["ts_ns"]))
+    # sometimes perfetto files use 'ts' as float string; try cast
+    for k in ("ts", "ts_us", "ts_ns"):
+        if k in event:
+            try:
+                v = int(float(event[k]))
+                if k == "ts_ns":
+                    return ns_to_us(v)
+                return v
+            except Exception:
+                pass
+    return None
+
+def extract_prefix_from_event(event: Dict[str, Any]) -> Optional[str]:
+    """
+    Try to extract trace prefix (hex string) from various fields:
+      - event["trace_id"] (string)
+      - event.get("args", {}).get("trace_id")
+      - event.get("trace_hash") numeric (format to 16-hex)
+      - event.get("args", {}).get("trace_hash")
+    Return prefix string (lowercase hex, without 0x) trimmed to 16 chars, or None.
+    """
+    if not event:
+        return None
+    cand = None
+    if "trace_id" in event and event["trace_id"]:
+        cand = str(event["trace_id"])
+    if cand is None:
+        args = event.get("args") or {}
+        if isinstance(args, dict):
+            cand = args.get("trace_id") or args.get("trace_hash")
+    # check numeric trace_hash
+    if cand is None:
+        if "trace_hash" in event and isinstance(event["trace_hash"], (int, float)):
+            try:
+                return f"{int(event['trace_hash']):016x}"
+            except Exception:
+                pass
+    if cand is None:
+        return None
+    # cand may be numeric string or hex string.
+    # If it looks like a decimal numeric string maybe produced by mistaken int->str; try int->hex
+    cand_str = str(cand)
+    # if cand_str contains non-hex characters (like decimal digits only but intended hex), try to parse as int decimal -> hex
+    # If cand_str length > 16 and contains only hex digits, keep left 16?
+    # We'll try a few heuristics:
+    s = cand_str.strip()
+    # remove possible 0x
+    if s.startswith("0x") or s.startswith("0X"):
+        s = s[2:]
+    # if it's purely decimal digits and too long, attempt parse decimal -> hex
+    if s.isdigit():
         try:
-            return int(event["ts_ns"] // 1000)
+            val = int(s, 10)
+            return f"{val:016x}"
         except Exception:
             pass
-    return None
-
-def safe_json_str(x):
+    # if it looks hex
+    import re
+    if re.fullmatch(r"[0-9a-fA-F]+", s):
+        # prefer last 16 hex chars? But our convention earlier uses first 16 of full trace id.
+        # Many producers stored prefix as full 16-hex prefix. So if s length >= 16, use first 16.
+        if len(s) >= 16:
+            return s[:16].lower()
+        else:
+            # pad left with zeros
+            return s.rjust(16, "0").lower()
+    # fallback: try parse as int
     try:
-        return json.dumps(x, ensure_ascii=False, separators=(",", ":"), default=str)
+        val = int(s, 0)
+        return f"{val:016x}"
     except Exception:
-        try:
-            return str(x)
-        except Exception:
-            return ""
+        return None
 
-def build_prefix_map_from_python(nodes: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    """
-    nodes: list of trace nodes (python/cbpf merged) each expected to have 'trace_id' maybe full hex.
-    返回 prefix_hex -> list of node dicts (可能多个)
-    """
-    m = {}
-    for node in nodes:
-        tid = node.get("trace_id")
-        if not tid:
-            continue
-        if not isinstance(tid, str):
-            try:
-                tid = str(tid)
-            except Exception:
-                continue
-        prefix = tid[:16].lower()
-        m.setdefault(prefix, []).append(node)
-    return m
+def aggregate_traces(python_cbpf_json: str, perfetto_jsons: List[str], cupti_jsons: List[str], out_csv: str):
+    # load python nodes
+    python_nodes = load_python_nodes(python_cbpf_json)
+    idx = TraceIndex(python_nodes)
 
-def find_python_node_by_pid_tid_time(nodes_by_tid: Dict[int, List[Dict[str, Any]]], pid:int, tid:int, ts_us:int):
-    """
-    若事件没有 trace_prefix，但 pid/tid 与某些 python node 匹配且时间包含 event 时间，则返回匹配 node（best-effort）
-    nodes_by_tid: dict tid -> list of nodes (each with ts_start, ts_end in ns)
-    ts_us: event time in microseconds
-    """
-    lst = nodes_by_tid.get(tid) or []
-    for node in lst:
-        ts_b = node.get("ts_start")
-        ts_e = node.get("ts_end")
-        if ts_b:
-            try:
-                ts_b_us = int(ts_b // 1000)
-            except Exception:
-                ts_b_us = None
-        else:
-            ts_b_us = None
-        if ts_e:
-            try:
-                ts_e_us = int(ts_e // 1000)
-            except Exception:
-                ts_e_us = None
-        else:
-            ts_e_us = None
-        # if event timestamp inside [ts_b_us, ts_e_us] (if both present) choose it
-        if ts_b_us is not None and ts_e_us is not None:
-            if ts_b_us <= ts_us <= ts_e_us:
-                return node
-        elif ts_b_us is not None:
-            # event after start -> assume belongs
-            if ts_us >= ts_b_us:
-                return node
-    return None
+    # prepare output CSV
+    fieldnames = [
+        "ts_us", "iso_time", "layer", "name", "ph", "pid", "tid",
+        "trace_prefix", "trace_id_full", "matched_node_name", "matched_node_layer",
+        "chain_names_root_to_node", "chain_trace_ids_root_to_node", "args_json"
+    ]
+    rows = []
 
-def aggregate_traces(python_cbpf_json: str, perfetto_jsons: List[str], cupti_jsons: List[str], out_csv: str, trace_map_out: Optional[str] = None):
-    # 1) load python/cbpf nodes (expected as a JSON array)
-    if not os.path.exists(python_cbpf_json):
-        raise FileNotFoundError(python_cbpf_json)
-    py_nodes_raw = load_json_flexible(python_cbpf_json)
-    if py_nodes_raw is None:
-        py_nodes = []
-    elif isinstance(py_nodes_raw, list):
-        py_nodes = py_nodes_raw
-    elif isinstance(py_nodes_raw, dict):
-        # if dict probably contains array somewhere; try 'nodes' or 'traces' or treat as single node dict
-        if "nodes" in py_nodes_raw and isinstance(py_nodes_raw["nodes"], list):
-            py_nodes = py_nodes_raw["nodes"]
-        elif "traces" in py_nodes_raw and isinstance(py_nodes_raw["traces"], list):
-            py_nodes = py_nodes_raw["traces"]
-        else:
-            # try to wrap as single node
-            py_nodes = [py_nodes_raw]
-    else:
-        raise RuntimeError("Unsupported python cbpf json structure")
+    def process_event(e: Dict[str, Any], source_layer_hint: str = ""):
+        ts_us = normalize_event_ts(e)
+        if ts_us is None:
+            return
+        iso = iso_from_us(ts_us)
+        pid = int(e.get("pid")) if e.get("pid") is not None else None
+        tid = int(e.get("tid")) if e.get("tid") is not None else None
+        name = e.get("name") or e.get("event") or ""
+        ph = e.get("ph", "")
+        args = e.get("args") or {}
+        # extract prefix
+        prefix = extract_prefix_from_event(e)
+        matched_node = None
+        matched_full = None
+        matched_name = ""
+        matched_layer = ""
+        chain_names = []
+        chain_ids = []
 
-    # build map prefix -> python full trace_id (may be many)
-    prefix_map = build_prefix_map_from_python(py_nodes)
+        if prefix:
+            matched_node = idx.find_by_prefix_and_time(prefix, ts_us)
+        if matched_node is None and pid is not None and tid is not None:
+            # fallback to pid/tid time window
+            matched_node = idx.find_by_pid_tid_and_time(pid, tid, ts_us)
+        if matched_node:
+            matched_full = matched_node.get("trace_id")
+            matched_name = matched_node.get("name", "")
+            matched_layer = matched_node.get("layer", "")
+            chain_names, chain_ids = idx.chain_from_node(matched_node)
+        row = {
+            "ts_us": ts_us,
+            "iso_time": iso,
+            "layer": source_layer_hint or e.get("cat") or matched_layer or "",
+            "name": name,
+            "ph": ph,
+            "pid": pid,
+            "tid": tid,
+            "trace_prefix": prefix or "",
+            "trace_id_full": matched_full or "",
+            "matched_node_name": matched_name,
+            "matched_node_layer": matched_layer,
+            "chain_names_root_to_node": " -> ".join(chain_names),
+            "chain_trace_ids_root_to_node": " -> ".join(chain_ids),
+            "args_json": json.dumps(args, ensure_ascii=False),
+        }
+        rows.append(row)
 
-    # also build nodes_by_tid for time-range matching
-    nodes_by_tid = {}
-    for n in py_nodes:
-        tid = n.get("tid")
-        try:
-            tid_int = int(tid) if tid is not None else None
-        except Exception:
-            tid_int = None
-        if tid_int is not None:
-            nodes_by_tid.setdefault(tid_int, []).append(n)
-
-    # 2) load perfetto events (python and cbpf perfetto)
-    perfetto_events = []
+    # Process perfetto JSONs
     for p in perfetto_jsons or []:
-        if not os.path.exists(p):
-            print(f"[WARN] perfetto json not found: {p}", file=sys.stderr)
+        if not p:
             continue
-        evs = load_json_lines(p)
-        perfetto_events.extend(evs)
+        try:
+            evs = load_perfetto_events(p)
+        except Exception as ex:
+            print(f"[WARN] failed to load perfetto {p}: {ex}", file=sys.stderr)
+            continue
+        for e in evs:
+            process_event(e, source_layer_hint="perfetto")
 
-    # 3) load cupti jsons (support JSONL or array)
-    cupti_events = []
+    # Process cupti JSONs (line-delimited or perfetto style)
     for c in cupti_jsons or []:
-        if not os.path.exists(c):
-            print(f"[WARN] cupti json not found: {c}", file=sys.stderr)
+        if not c:
             continue
-        evs = load_json_lines(c)
-        cupti_events.extend(evs)
+        try:
+            evs = load_cupti_events(c)
+        except Exception as ex:
+            print(f"[WARN] failed to load cupti {c}: {ex}", file=sys.stderr)
+            continue
+        for e in evs:
+            process_event(e, source_layer_hint="cupti")
 
-    # 4) normalize and try to attach python trace_id via prefix
-    merged_rows = []
+    # Optionally also include python nodes themselves as events (B/E) to show context
+    for n in python_nodes:
+        ev = {
+            "ts": n["_ts_start_us"],
+            "name": n.get("name", ""),
+            "cat": n.get("layer", "python"),
+            "ph": "B",
+            "pid": n.get("pid"),
+            "tid": n.get("tid"),
+            "args": n.get("meta", {}),
+            "trace_id": n.get("trace_id")[:16] if n.get("trace_id") else None
+        }
+        process_event(ev, source_layer_hint="python")
 
-    # a) add python nodes -> create B and E events
-    for n in py_nodes:
-        trace_id = n.get("trace_id") or ""
-        parent_id = n.get("parent_id") or ""
-        layer = n.get("layer") or "python"
-        name = n.get("name") or ""
-        pid = n.get("pid") or 0
-        tid = n.get("tid") or 0
-        ts_start = n.get("ts_start")
-        ts_end = n.get("ts_end")
-        args = n.get("meta") or {}
-        # normalize microseconds
-        if ts_start is not None:
-            try:
-                ts_b = int(ts_start // 1000)
-            except Exception:
-                ts_b = None
-        else:
-            ts_b = None
-        if ts_end is not None:
-            try:
-                ts_e = int(ts_end // 1000)
-            except Exception:
-                ts_e = None
-        else:
-            ts_e = None
-
-        prefix = trace_id[:16].lower() if isinstance(trace_id, str) and len(trace_id) >= 16 else None
-
-        if ts_b is not None:
-            merged_rows.append({
-                "ts_us": ts_b,
-                "layer": layer,
-                "name": name,
-                "ph": "B",
-                "pid": pid,
-                "tid": tid,
-                "trace_id": trace_id,
-                "trace_prefix": prefix,
-                "parent_id": parent_id,
-                "dur_us": None,
-                "args": args,
-                "src": "python_node"
-            })
-        if ts_e is not None:
-            dur = None
-            if ts_b is not None:
-                dur = ts_e - ts_b
-            merged_rows.append({
-                "ts_us": ts_e,
-                "layer": layer,
-                "name": name,
+        if n.get("_ts_end_us") is not None:
+            ev2 = {
+                "ts": n["_ts_end_us"],
+                "name": n.get("name", ""),
+                "cat": n.get("layer", "python"),
                 "ph": "E",
-                "pid": pid,
-                "tid": tid,
-                "trace_id": trace_id,
-                "trace_prefix": prefix,
-                "parent_id": parent_id,
-                "dur_us": dur,
+                "pid": n.get("pid"),
+                "tid": n.get("tid"),
                 "args": {},
-                "src": "python_node"
-            })
+                "trace_id": n.get("trace_id")[:16] if n.get("trace_id") else None
+            }
+            process_event(ev2, source_layer_hint="python")
 
-    # b) add perfetto events
-    for ev in perfetto_events:
-        ts = ts_from_event(ev)
-        if ts is None:
-            continue
-        name = ev.get("name") or ev.get("arg", ev.get("cat", "perf_event"))
-        layer = ev.get("cat") or "perfetto"
-        ph = ev.get("ph") or ev.get("phase") or "B"
-        pid = ev.get("pid") or 0
-        tid = ev.get("tid") or 0
-        # try to get trace_prefix from event fields / args
-        prefix = None
-        # event may store as string in "trace_id"
-        if "trace_id" in ev:
-            prefix = normalize_prefix_hex(ev["trace_id"])
-        # or inside args: ev.get("args", {}).get("trace_id")
-        if not prefix and isinstance(ev.get("args"), dict):
-            prefix = normalize_prefix_hex(ev["args"].get("trace_id"))
-        # find python trace_id by prefix
-        full_trace = None
-        if prefix and prefix in prefix_map:
-            # pick first python trace node with that prefix (could be multiple)
-            lst = prefix_map.get(prefix)
-            if lst:
-                full_trace = lst[0].get("trace_id")
-        # fallback: try pid/tid/time-range matching
-        if not full_trace:
-            try:
-                ttid = int(tid)
-                if ttid in nodes_by_tid and ts is not None:
-                    node = find_python_node_by_pid_tid_time(nodes_by_tid, pid, ttid, ts)
-                    if node:
-                        full_trace = node.get("trace_id")
-                        if full_trace:
-                            prefix = full_trace[:16].lower()
-            except Exception:
-                pass
+    # sort rows by ts_us
+    rows.sort(key=lambda r: r["ts_us"])
 
-        merged_rows.append({
-            "ts_us": int(ts),
-            "layer": layer,
-            "name": name,
-            "ph": ph,
-            "pid": pid,
-            "tid": tid,
-            "trace_id": full_trace,
-            "trace_prefix": prefix,
-            "parent_id": None,
-            "dur_us": None,
-            "args": ev.get("args") or {},
-            "src": "perfetto"
-        })
-
-    # c) add cupti events (similar handling)
-    for ev in cupti_events:
-        ts = ts_from_event(ev)
-        if ts is None:
-            continue
-        name = ev.get("name") or ev.get("op") or ev.get("event", "cupti")
-        layer = ev.get("cat") or "cupti"
-        ph = ev.get("ph") or ev.get("phase") or "B"
-        pid = ev.get("pid") or 0
-        tid = ev.get("tid") or 0
-
-        prefix = None
-        if "trace_id" in ev:
-            prefix = normalize_prefix_hex(ev["trace_id"])
-        if not prefix and isinstance(ev.get("args"), dict):
-            prefix = normalize_prefix_hex(ev["args"].get("trace_id"))
-
-        full_trace = None
-        if prefix and prefix in prefix_map:
-            lst = prefix_map.get(prefix)
-            if lst:
-                full_trace = lst[0].get("trace_id")
-
-        if not full_trace:
-            try:
-                ttid = int(tid)
-                if ttid in nodes_by_tid and ts is not None:
-                    node = find_python_node_by_pid_tid_time(nodes_by_tid, pid, ttid, ts)
-                    if node:
-                        full_trace = node.get("trace_id")
-                        if full_trace:
-                            prefix = full_trace[:16].lower()
-            except Exception:
-                pass
-
-        merged_rows.append({
-            "ts_us": int(ts),
-            "layer": layer,
-            "name": name,
-            "ph": ph,
-            "pid": pid,
-            "tid": tid,
-            "trace_id": full_trace,
-            "trace_prefix": prefix,
-            "parent_id": None,
-            "dur_us": ev.get("dur_ns") and int(ev.get("dur_ns")//1000) or None,
-            "args": ev.get("args") or {},
-            "src": "cupti"
-        })
-
-    # sort by timestamp
-    merged_rows.sort(key=lambda x: (x["ts_us"] or 0, x.get("pid", 0), x.get("tid", 0)))
-
-    # write CSV header
-    headers = ["ts_us", "iso_time", "layer", "name", "ph", "pid", "tid", "trace_id", "trace_prefix", "parent_id", "dur_us", "args_json", "src"]
+    # write CSV
+    os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
     with open(out_csv, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(headers)
-        for r in merged_rows:
-            ts_us = r.get("ts_us")
-            iso = datetime.utcfromtimestamp(ts_us/1_000_000).isoformat() + "Z" if ts_us else ""
-            argsj = safe_json_str(r.get("args") or {})
-            writer.writerow([
-                ts_us,
-                iso,
-                r.get("layer"),
-                r.get("name"),
-                r.get("ph"),
-                r.get("pid"),
-                r.get("tid"),
-                r.get("trace_id") or "",
-                r.get("trace_prefix") or "",
-                r.get("parent_id") or "",
-                r.get("dur_us") or "",
-                argsj,
-                r.get("src")
-            ])
+        w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
 
-    # optional trace map output
-    if trace_map_out:
-        # create compact mapping prefix -> python trace_id (first occurrence)
-        compact = {}
-        for pref, lst in prefix_map.items():
-            compact[pref] = lst[0].get("trace_id") if lst else ""
-        with open(trace_map_out, "w", encoding="utf-8") as f:
-            json.dump(compact, f, ensure_ascii=False, indent=2)
+    print(f"[INFO] Wrote {len(rows)} aggregated events to {out_csv}")
 
-    return {
-        "merged_rows": merged_rows,
-        "prefix_map": prefix_map
-    }
-
-def main():
-    parser = argparse.ArgumentParser(description="Aggregate Python/CBPF/Perfetto/CUPTI traces into a single timeline CSV")
-    parser.add_argument("--python_cbpf_json", required=True, help="Python cbpf merged traces JSON (array)")
-    parser.add_argument("--perfetto_jsons", nargs="*", default=[], help="Perfetto JSON files (can be array or wrapper or JSONL)")
-    parser.add_argument("--cupti_jsons", nargs="*", default=[], help="CUPTI perfetto/jsonl files (one JSON object per line often)")
-    parser.add_argument("--out", required=True, help="Output CSV path")
-    parser.add_argument("--trace_map_out", default=None, help="Optional write prefix->trace_id map JSON")
-    args = parser.parse_args()
-
-    res = aggregate_traces(args.python_cbpf_json, args.perfetto_jsons, args.cupti_jsons, args.out, args.trace_map_out)
-    print(f"[INFO] wrote merged CSV to {args.out}  events={len(res['merged_rows'])}")
-    if args.trace_map_out:
-        print(f"[INFO] wrote trace map to {args.trace_map_out}")
+# ---- CLI ----
+def parse_args():
+    p = argparse.ArgumentParser(description="Aggregate Python/CBPF/CUPTI traces into a chained CSV")
+    p.add_argument("--python_cbpf_json", required=True, help="python+cbpf traces JSON (list of nodes)")
+    p.add_argument("--perfetto_jsons", nargs="*", default=[], help="Perfetto JSON file(s) (python+cbpf perfetto output)")
+    p.add_argument("--cupti_jsons", nargs="*", default=[], help="CUPTI JSON file(s) (perfetto-like or newline-delimited JSON)")
+    p.add_argument("--out", required=True, help="Output CSV path")
+    return p.parse_args()
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    aggregate_traces(args.python_cbpf_json, args.perfetto_jsons, args.cupti_jsons, args.out)

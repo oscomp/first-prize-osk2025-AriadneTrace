@@ -1,4 +1,3 @@
-# pytracer/example_trace_vllm.py
 import importlib
 import sys
 import os
@@ -19,6 +18,7 @@ MODEL_PATH = "/root/ebpf_upload/project2721707-301273/src/opt-125m"
 OUT_JSON = "python_and_ebpf_layer_traces.json"
 OUT_PERFETTO = "python_and_ebpf_layer_perfetto.json"
 TRACE_CFG_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "configs", "trace_cfg.json")
+
 if not os.path.exists(TRACE_CFG_PATH):
     TRACE_CFG_PATH = "/root/ebpf_upload/project2721707-301273/configs/trace_cfg.json"
 
@@ -47,7 +47,7 @@ def patch_high_level(tracer: PythonTracer):
             logger.info("patched vllm.LLM.generate")
     except Exception as e:
         logger.debug(f"patch vllm.LLM.generate failed: {e}")
-
+        
     try:
         mod = importlib.import_module("vllm.engine.llm_engine")
         if hasattr(mod, "LLMEngine"):
@@ -55,7 +55,7 @@ def patch_high_level(tracer: PythonTracer):
             logger.info("patched vllm.engine.llm_engine.LLMEngine.step")
     except Exception as e:
         logger.debug(f"patch llm_engine.step failed: {e}")
-
+        
     try:
         mod2 = importlib.import_module("vllm.model_executor.model_runner")
         if hasattr(mod2, "ModelRunner"):
@@ -68,6 +68,7 @@ def init_cupti_and_trace_prefix(trace_prefix_str):
     """初始化 cupti_tracer 并设置 trace_id 前缀"""
     try:
         from cupti_tracer.cupti_loader import init as cupti_init, set_trace_prefix
+        
         if os.path.exists(TRACE_CFG_PATH):
             cupti_init(
                 TRACE_CFG_PATH,
@@ -78,50 +79,47 @@ def init_cupti_and_trace_prefix(trace_prefix_str):
             logger.info(f"cupti_tracer initialized with config {TRACE_CFG_PATH}")
         else:
             logger.warning(f"trace config not found for cupti init: {TRACE_CFG_PATH}")
-        
+            
         # 将字符串 trace_id 转为 64-bit int
         trace_prefix_int = trace_id_to_int(trace_prefix_str)
         set_trace_prefix(os.getpid(), trace_prefix_int)
         logger.info(f"CUPTI trace prefix set: {trace_prefix_int}")
-
     except Exception as e:
         logger.warning(f"cupti_tracer not available or init failed: {e}")
 
 def main():
     prof = Profiler()
     tracer = PythonTracer(profiler=prof)
-
     tracer.auto_patch_from_config(TRACE_CFG_PATH)
     patch_high_level(tracer)
-
+    
     try:
         from .context import TraceContext
     except ImportError:
         from context import TraceContext
-
+        
     top_trace_str = new_trace_id()  # 字符串 trace_id
     top_trace_int = trace_id_to_int(top_trace_str)  # 整数 trace_id，用于 CUPTI/CBPF
-
+    
     # 初始化 CUPTI
     init_cupti_and_trace_prefix(top_trace_str)
-
+    
     with TraceContext(top_trace_str, None):
         try:
             from vllm import LLM, SamplingParams
-
+            
             logger.info("Loading vLLM model ...")
             llm = LLM(model=MODEL_PATH)
             params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=32)
             prompt = "Hello, my name is"
-
+            
             nvtx_mark(f"trace_id={top_trace_str}|LLM.generate:B")
             outputs = llm.generate([prompt], params)
             nvtx_mark(f"trace_id={top_trace_str}|LLM.generate:E")
-
+            
             prof.save_json(OUT_JSON)
             prof.save_perfetto(OUT_PERFETTO)
             logger.info(f"Saved traces: {OUT_JSON}, {OUT_PERFETTO}")
-
         finally:
             tracer.restore_all()
 

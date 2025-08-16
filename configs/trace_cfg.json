@@ -38,7 +38,9 @@
     ],
     "pid": -1,
     "run_seconds": 30,
-    "demangle": true
+    "demangle": true,
+    "events_log": "/root/ebpf_upload/project2721707-301273/cbpf_layer_traces.json",
+    "perfetto_log": "/root/ebpf_upload/project2721707-301273/cbpf_layer_perfetto.json"
   },
 
   "cupti": {
