@@ -1,0 +1,160 @@
+{
+  "python": {
+    "patch": {
+      "modules": [
+        {
+          "module": "transformers.pipelines.text_generation",
+          "class": "TextGenerationPipeline",
+          "functions": ["__call__", "generate"]
+        },
+        {
+          "module": "transformers.generation_utils",
+          "class": "GenerationMixin",
+          "functions": ["generate"]
+        }
+      ]
+    },
+    "layer_map": {
+      "transformers.pipelines.text_generation": "python",
+      "transformers.generation_utils": "python"
+    }
+  },
+
+  "cbpf": {
+    "targets": [
+      {
+        "path": "/root/miniconda3/envs/vllm_310/lib/python3.10/site-packages/torch/lib/libtorch_cuda.so",
+        "regex": true,
+        "patterns": [
+          "aoti_torch_cuda__foreach_add__Tensor",
+          "aoti_torch_cuda_rsub_Tensor",
+          "aoti_torch_cuda__foreach_mul__Tensor",
+          "aoti_torch_cuda_div_Scalar_out",
+          "aoti_torch_cuda__sparse_sparse_matmul_out",
+          "aoti_torch_cuda_linear_out",
+          "aoti_torch_cuda_convolution",
+          "aoti_torch_cuda_slow_conv_transpose2d_out",
+          "aoti_torch_cuda_relu_out",
+          "aoti_torch_cuda__foreach_sigmoid_out",
+          "aoti_torch_cuda__foreach_tanh_out",
+          "aoti_torch_cuda__softmax_out",
+          "aoti_torch_cuda_mse_loss_out",
+          "aoti_torch_cuda_binary_cross_entropy",
+          "aoti_torch_cuda_cross_entropy",
+          "aoti_torch_cuda_mkldnn_max_pool2d_out",
+          "aoti_torch_cuda_max_unpool2d",
+          "aoti_torch_cuda_cudnn_batch_norm",
+          "aoti_torch_cuda_native_dropout",
+          "aoti_torch_cuda_embedding",
+          "aoti_torch_cuda__lstm_mps_out",
+          "aoti_torch_cuda_adaptive_max_pool2d_out",
+          "aoti_torch_cuda_adaptive_avg_pool2d_out"
+        ]
+      },
+      {
+        "path": "/root/miniconda3/envs/vllm_310/lib/python3.10/site-packages/torch/lib/libtorch_cpu.so",
+        "regex": true,
+        "patterns": [
+          "aoti_torch_cpu__foreach_add__Tensor",
+          "aoti_torch_cpu_rsub_Tensor",
+          "aoti_torch_cpu__foreach_mul__Tensor",
+          "aoti_torch_cpu_div_Scalar_out",
+          "aoti_torch_cpu__sparse_sparse_matmul_out",
+          "aoti_torch_cpu_linear_out",
+          "aoti_torch_cpu_convolution",
+          "aoti_torch_cpu_slow_conv_transpose2d_out",
+          "aoti_torch_cpu_relu_out",
+          "aoti_torch_cpu__foreach_sigmoid_out",
+          "aoti_torch_cpu__foreach_tanh_out",
+          "aoti_torch_cpu__softmax_out",
+          "aoti_torch_cpu_mse_loss_out",
+          "aoti_torch_cpu_binary_cross_entropy",
+          "aoti_torch_cpu_cross_entropy",
+          "aoti_torch_cpu_mkldnn_max_pool2d_out",
+          "aoti_torch_cpu_max_unpool2d",
+          "aoti_torch_cpu_cudnn_batch_norm_out",
+          "aoti_torch_cpu_native_dropout",
+          "aoti_torch_cpu_embedding",
+          "aoti_torch_cpu__lstm_mps_out",
+          "aoti_torch_cpu_adaptive_max_pool2d_out",
+          "aoti_torch_cpu_adaptive_avg_pool2d_out"
+        ]
+      }
+    ],
+    "pid": -1,
+    "run_seconds": 60,
+    "demangle": true,
+    "events_log": "{outdir}/cbpf_layer_traces.json",
+    "perfetto_log": "{outdir}/cbpf_layer_perfetto.json"
+  },
+
+  "cupti": {
+    "enabled": true,
+    "cuda_runtime_libs": [
+      "/usr/local/cuda-11.8/lib64/libcudart.so",
+      "/usr/lib/x86_64-linux-gnu/libcudart.so"
+    ],
+    "hook_functions": {
+      "cudaMalloc": "cudaMalloc",
+      "cudaFree": "cudaFree",
+      "cudaMemcpy": "cudaMemcpy",
+      "cudaMemcpyAsync": "cudaMemcpyAsync",
+      "cudaMemset": "cudaMemset",
+      "cudaStreamSynchronize": "cudaStreamSynchronize",
+      "cudaLaunchKernel": "cudaLaunchKernel"
+    },
+    "log_options": {
+      "events_log": "{outdir}/cupti_events_{pid}.log",
+      "perfetto_log": "{outdir}/cupti_perfetto_{pid}.json",
+      "max_event_size_bytes": 10485760
+    },
+    "shm": {
+      "map_name_prefix": "/trace_map_",
+      "bucket_count": 65536
+    }
+  },
+
+  "client_cfg": {
+    "libcudart": {
+      "file_list": [
+        "/usr/local/cuda-11.8/lib64/libcudart.so",
+        "/usr/lib/x86_64-linux-gnu/libcudart.so"
+      ],
+      "func_sym": {
+        "cudaMalloc": "cudaMalloc",
+        "cudaFree": "cudaFree",
+        "cudaDeviceSynchronize": "cudaDeviceSynchronize",
+        "cudaGetLastError": "cudaGetLastError",
+        "cudaMemcpyAsync": "cudaMemcpyAsync",
+        "cudaMemset": "cudaMemset",
+        "cudaLaunchKernel": "cudaLaunchKernel"
+      }
+    },
+    "libnccl": {
+      "file_list": [
+        "/usr/lib/x86_64-linux-gnu/libnccl.so"
+      ],
+      "func_sym": {
+        "ncclCommInitRank": "ncclCommInitRank",
+        "ncclAllReduce": "ncclAllReduce",
+        "ncclBroadcast": "ncclBroadcast"
+      }
+    },
+    "libtorch_cuda": {
+      "file_list": [],
+      "func_sym": {}
+    },
+    "libtorch_cpu": {
+      "file_list": [],
+      "func_sym": {}
+    }
+  },
+
+  "uprobe_cfg": {
+    "func_sym": {
+      "pyCallFunc": "PyObject_CallFunction"
+    },
+    "py_fliter": {},
+    "py2lib": {}
+  }
+}
