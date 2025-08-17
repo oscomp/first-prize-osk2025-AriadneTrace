@@ -1,0 +1,19 @@
+{
+  "pid": -1,
+  "run_seconds": 20,
+  "demangle": true,
+  "targets": [
+    {
+      "path": "/root/miniconda3/envs/vllm_310/lib/python3.10/site-packages/vllm/_C.cpython-310-x86_64-linux-gnu.so",
+      "regex": true,
+      "patterns": [
+        "_Z11copy_blocksR.*",
+        "_Z10swap_blocks.*",
+        "CustomAllreduce.*",
+        "paged_attention.*",
+        "marlin_gemm.*",
+        "aqlm_dequant.*"
+      ]
+    }
+  ]
+}
