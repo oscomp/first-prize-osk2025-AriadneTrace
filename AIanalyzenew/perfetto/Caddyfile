@@ -1,0 +1,21 @@
+:10000 {
+	root * ./
+	file_server
+
+	header {
+		# 允许来自所有域的请求（开发用）
+		Access-Control-Allow-Origin "*"
+		# 允许的 HTTP 方法
+		Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS"
+		# 允许的请求头
+		Access-Control-Allow-Headers "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization"
+		# 预检请求缓存时间（秒）
+		Access-Control-Max-Age "1728000"
+	}
+
+	# 自动响应 OPTIONS 预检请求
+	@options {
+		method OPTIONS
+	}
+	respond @options 204
+}
