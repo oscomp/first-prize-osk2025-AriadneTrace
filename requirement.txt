@@ -1,0 +1,26 @@
+# Python 基础依赖
+numpy>=1.23
+pandas>=1.5
+scipy>=1.10
+
+# 可视化 / 聚合
+matplotlib>=3.7
+seaborn>=0.12
+
+# 异步追踪 / 事件处理
+tqdm>=4.65
+asyncio
+
+# vLLM 及 LLM 相关
+vllm==4.1
+
+# BCC / eBPF
+bcc>=0.25
+
+# JSON / 配置处理
+nlohmann-json>=3.11.2
+
+# Perfetto / trace 处理
+protobuf>=4.23
+
+pyyaml>=6.0
