@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI 性能分析工具</title>
+  <style>
+    body { font-family: sans-serif; padding: 20px; }
+    #result { white-space: pre-wrap; margin-top: 20px; background: #f5f5f5; padding: 10px; border: 1px solid #ccc; }
+    button { margin-top: 10px; padding: 5px 10px; }
+  </style>
+</head>
+<body>
+  <h1>AI 性能分析工具</h1>
+  <input type="file" id="jsonFile" accept=".json">
+  <button id="analyzeBtn">分析</button>
+  <div id="result">分析结果会显示在这里</div>
+
+  <script>
+    const fileInput = document.getElementById('jsonFile');
+    const analyzeBtn = document.getElementById('analyzeBtn');
+    const resultDiv = document.getElementById('result');
+
+    let jsonData = null;
+
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const text = await file.text();
+      try {
+        jsonData = JSON.parse(text);
+        resultDiv.innerText = "✅ JSON 文件加载成功，点击分析按钮开始分析";
+      } catch (err) {
+        jsonData = null;
+        resultDiv.innerText = '❌ JSON 解析失败: ' + err;
+      }
+    });
+
+    analyzeBtn.addEventListener('click', async () => {
+      if (!jsonData) {
+        resultDiv.innerText = "❌ 请先上传有效 JSON 文件";
+        return;
+      }
+
+      resultDiv.innerText = "🤖 AI 分析中，请稍候...";
+
+      try {
+        const response = await fetch('/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ events: jsonData.traceEvents || jsonData })
+        });
+        const data = await response.json();
+        resultDiv.innerText = data.message;
+      } catch (err) {
+        resultDiv.innerText = '❌ 分析请求失败: ' + err;
+      }
+    });
+  </script>
+</body>
+</html>
